@@ -2,6 +2,7 @@
 // light coming back from the water.
 const SUN: vec3<f32> = vec3<f32>(0.0, 0.10, -0.995);
 
+// Waves dragging each other, after afl_ext's "Very fast procedural ocean" (MIT, see NOTICE).
 fn wave_height(p: vec2<f32>, octaves: i32) -> f32 {
     var q = p * 0.18;
     var height = 0.0;

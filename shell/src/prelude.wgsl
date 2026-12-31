@@ -36,6 +36,7 @@ fn world_at(uv: vec2<f32>, depth: f32) -> vec3<f32> {
 
 fn ray_dir(uv: vec2<f32>) -> vec3<f32> { return normalize(world_at(uv, 1.0) - g.eye); }
 
+// After Dave Hoskins' "Hash without Sine" (MIT, see NOTICE).
 fn hash31(p: vec3<f32>) -> f32 {
     var q = fract(p * 0.1031);
     q += dot(q, q.zyx + 31.32);
