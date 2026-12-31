@@ -47,9 +47,9 @@ fn device_button_to_gpui(button: u32) -> Option<MouseButton> {
 }
 use crate::time_ext::Instant;
 use anyhow::{Context as _, Result};
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_family = "wasm", gpui_mobile)))]
 use arboard::Clipboard as ArboardClipboard;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_family = "wasm", gpui_mobile)))]
 use clipboard_rs::{
     Clipboard as _, ClipboardContent, ClipboardContext, ContentFormat, RustImageData,
     common::RustImage as _,
@@ -175,8 +175,11 @@ pub(crate) struct CrossPlatform {
     _open_urls_handler: super::macos_open_urls::OpenUrlsHandler,
     menus: RefCell<Option<Vec<crate::OwnedMenu>>>,
     dock_menu: RefCell<Vec<crate::OwnedMenuItem>>,
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(any(target_family = "wasm", gpui_mobile)))]
     clipboard: Option<ClipboardContext>,
+    /// GPUI-3D: copies stay inside the app on a phone.
+    #[cfg(gpui_mobile)]
+    clipboard: RefCell<Option<crate::ClipboardItem>>,
     #[cfg(not(target_family = "wasm"))]
     single_instance: RefCell<Option<SingleInstance>>,
     active_context: ActiveContext,
@@ -184,7 +187,7 @@ pub(crate) struct CrossPlatform {
     compositor: Compositor,
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_family = "wasm", gpui_mobile)))]
 fn system_clipboard_contents(item: &crate::ClipboardItem) -> Option<Vec<ClipboardContent>> {
     let mut contents = Vec::new();
     if let Some(text) = item.text() {
@@ -205,7 +208,7 @@ fn system_clipboard_contents(item: &crate::ClipboardItem) -> Option<Vec<Clipboar
     (!contents.is_empty()).then_some(contents)
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_family = "wasm", gpui_mobile)))]
 fn clipboard_item_from_contents(
     contents: Vec<ClipboardContent>,
     formats: &[crate::ClipboardFormat],
@@ -272,6 +275,8 @@ fn window_event_span_name(event: &winit::event::WindowEvent) -> &'static str {
 }
 
 struct AppState {
+    #[cfg(gpui_mobile)]
+    touch: super::touch::TouchMouse,
     #[cfg(target_os = "macos")]
     launched: bool,
     windows: FxHashMap<winit::window::WindowId, CrossWindow>,
@@ -332,7 +337,7 @@ impl CrossPlatform {
         };
 
         let (main_tx, main_rx) = PriorityQueueReceiver::new();
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(not(any(target_family = "wasm", gpui_mobile)))]
         let clipboard = match ClipboardContext::new() {
             Ok(clipboard) => Some(clipboard),
             Err(error) => {
@@ -340,8 +345,10 @@ impl CrossPlatform {
                 None
             }
         };
-        let mut event_loop =
-            winit::event_loop::EventLoop::<CrossEvent>::with_user_event().build()?;
+        let mut event_loop_builder = winit::event_loop::EventLoop::<CrossEvent>::with_user_event();
+        #[cfg(target_os = "android")]
+        super::mobile::with_android_app(&mut event_loop_builder)?;
+        let mut event_loop = event_loop_builder.build()?;
         event_loop.set_control_flow(winit::event_loop::ControlFlow::Poll);
         let event_loop_proxy = event_loop.create_proxy();
         #[cfg(target_os = "macos")]
@@ -373,8 +380,10 @@ impl CrossPlatform {
             _open_urls_handler: open_urls_handler,
             menus: RefCell::new(None),
             dock_menu: RefCell::new(Vec::new()),
-            #[cfg(not(target_family = "wasm"))]
+            #[cfg(not(any(target_family = "wasm", gpui_mobile)))]
             clipboard,
+            #[cfg(gpui_mobile)]
+            clipboard: RefCell::default(),
             #[cfg(not(target_family = "wasm"))]
             single_instance: RefCell::new(None),
             active_context: Rc::new(Cell::new(None)),
@@ -462,6 +471,8 @@ impl Platform for CrossPlatform {
         let mut app_state = AppState {
             #[cfg(target_os = "macos")]
             launched: false,
+            #[cfg(gpui_mobile)]
+            touch: Default::default(),
             windows: Default::default(),
             window_handles: Default::default(),
             on_finish_launching: Cell::new(Some(on_finish_launching)),
@@ -777,7 +788,7 @@ impl Platform for CrossPlatform {
     }
 
     fn open_url(&self, url: &str) {
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(not(any(target_family = "wasm", gpui_mobile)))]
         if let Err(err) = ::open::that_detached(url) {
             log::error!("failed to open_url {url:?}: {err:?}");
         }
@@ -803,7 +814,7 @@ impl Platform for CrossPlatform {
     ) -> futures::channel::oneshot::Receiver<anyhow::Result<Option<Vec<std::path::PathBuf>>>> {
         let (sender, receiver) = futures::channel::oneshot::channel();
 
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(not(any(target_family = "wasm", gpui_mobile)))]
         {
             enum PickType {
                 File,
@@ -858,7 +869,7 @@ impl Platform for CrossPlatform {
                 };
             });
             task.detach();
-        } // #[cfg(not(target_family = "wasm"))]
+        } // #[cfg(not(any(target_family = "wasm", gpui_mobile)))]
 
         receiver
     }
@@ -870,7 +881,7 @@ impl Platform for CrossPlatform {
     ) -> futures::channel::oneshot::Receiver<anyhow::Result<Option<std::path::PathBuf>>> {
         let (sender, receiver) = futures::channel::oneshot::channel();
 
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(not(any(target_family = "wasm", gpui_mobile)))]
         {
             let mut dialog = rfd::AsyncFileDialog::new();
             dialog = dialog.set_title("Save File");
@@ -895,7 +906,7 @@ impl Platform for CrossPlatform {
     }
 
     fn reveal_path(&self, path: &std::path::Path) {
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(not(any(target_family = "wasm", gpui_mobile)))]
         if let Err(err) = opener::reveal(path) {
             let fallback_path = if path.is_file() {
                 path.parent().unwrap_or(path)
@@ -915,7 +926,7 @@ impl Platform for CrossPlatform {
     }
 
     fn open_with_system(&self, path: &std::path::Path) {
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(not(any(target_family = "wasm", gpui_mobile)))]
         if let Err(err) = ::open::that_detached(path) {
             log::error!("failed to open_with_system {path:?}: {err:?}");
         }
@@ -1043,7 +1054,9 @@ impl Platform for CrossPlatform {
     }
 
     fn write_to_clipboard(&self, item: crate::ClipboardItem) {
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(gpui_mobile)]
+        self.clipboard.replace(Some(item));
+        #[cfg(not(any(target_family = "wasm", gpui_mobile)))]
         {
             let Some(contents) = system_clipboard_contents(&item) else {
                 log::warn!(
@@ -1113,7 +1126,7 @@ impl Platform for CrossPlatform {
         &self,
         _formats: &[crate::ClipboardFormat],
     ) -> Option<crate::ClipboardItem> {
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(not(any(target_family = "wasm", gpui_mobile)))]
         {
             let formats = _formats;
             if let Some(clipboard) = &self.clipboard {
@@ -1158,6 +1171,10 @@ impl Platform for CrossPlatform {
                     None
                 }
             }
+        }
+        #[cfg(gpui_mobile)]
+        {
+            self.clipboard.borrow().clone()
         }
         #[cfg(target_family = "wasm")]
         {
@@ -1636,7 +1653,13 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
             crate::render_stats::external_scope("Main: event loop idle (waiting for OS event)");
     }
 
-    fn suspended(&mut self, _event_loop: &ActiveEventLoop) {}
+    fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        // GPUI-3D: Android takes the native window back. Its swapchain must go first.
+        #[cfg(target_os = "android")]
+        for window in self.windows.values() {
+            window.drop_renderer();
+        }
+    }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         // Stop the compositor thread (a bounded wait). It drops every
@@ -1701,6 +1724,12 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
             }
         }
 
+        // GPUI-3D: back on screen, with a new native window.
+        #[cfg(target_os = "android")]
+        for window in self.windows.values() {
+            window.restore_renderer();
+        }
+
         if let Some(on_finish_launching) = self.on_finish_launching.take() {
             on_finish_launching();
         } else if let Some(mut callback) = self.callbacks.on_reopen.take() {
@@ -1723,6 +1752,14 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
         window_id: winit::window::WindowId,
         event: winit::event::WindowEvent,
     ) {
+        // GPUI-3D: a finger comes back here as the mouse events it stands for.
+        #[cfg(gpui_mobile)]
+        if let winit::event::WindowEvent::Touch(touch) = event {
+            for event in self.touch.touch(touch.id, touch.phase, touch.location) {
+                self.window_event(event_loop, window_id, event.into_window_event(touch.device_id));
+            }
+            return;
+        }
         self.ran_since_wait = true;
         // One span per winit event, named by kind; everything the event causes
         // (input dispatch, resize, redraw) nests underneath.
@@ -1943,12 +1980,12 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
             } if event.state == winit::event::ElementState::Pressed => {}
 
             winit::event::WindowEvent::KeyboardInput { event, .. } => {
-                #[cfg(not(target_family = "wasm"))]
+                #[cfg(not(any(target_family = "wasm", gpui_mobile)))]
                 let native_text = {
                     use winit::platform::modifier_supplement::KeyEventExtModifierSupplement as _;
                     event.text_with_all_modifiers()
                 };
-                #[cfg(target_family = "wasm")]
+                #[cfg(any(target_family = "wasm", gpui_mobile))]
                 let native_text = event.text.as_deref();
 
                 let modifiers = self.current_modifiers;

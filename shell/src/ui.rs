@@ -43,7 +43,8 @@ impl Ui {
             #[cfg(all(feature = "metal", target_os = "macos"))]
             Self::Metal => Backends::METAL,
         };
-        WgpuOptions { backends, ..Default::default() }
+        // Where OpenGL ES is also there, as on Android, it is the fallback.
+        WgpuOptions { backends, preferred_backends: Backends::PRIMARY, ..Default::default() }
     }
 
     #[cfg(not(feature = "wgpu"))]

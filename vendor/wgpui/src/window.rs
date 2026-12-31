@@ -3712,6 +3712,12 @@ impl Window {
         self.platform_window.set_edited(edited);
     }
 
+    /// GPUI-3D: how far the system reaches into each edge (status bar, notch, home
+    /// indicator). Pad the root of your UI with it on a phone; zero on a desktop.
+    pub fn safe_area_insets(&self) -> Edges<Pixels> {
+        self.platform_window.safe_area_insets()
+    }
+
     /// Determine the display on which the window is visible.
     pub fn display(&self, cx: &App) -> Option<Rc<dyn PlatformDisplay>> {
         cx.platform
