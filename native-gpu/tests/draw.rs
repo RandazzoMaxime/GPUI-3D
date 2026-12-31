@@ -114,3 +114,16 @@ fn a_new_texture_is_empty() {
     assert_eq!(pixels[..4], [1, 2, 3, 4], "the upload comes after the clear");
     assert!(pixels[4..].iter().all(|byte| *byte == 0), "left-over memory shows at the edges of images");
 }
+
+#[test]
+fn a_new_buffer_is_empty_and_the_last_write_wins() {
+    // Alpha comes from memory nobody wrote: 0, so the quad adds light and hides nothing.
+    let Some(quads) = Quads::new(&[quad([0.0, 0.0, 1.0, 1.0], GREEN)]) else { return };
+    let bytes = |values: &[f32]| values.iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<u8>>();
+    quads.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+    let blank = quads.with_blank_quads();
+    blank.queue.write_buffer(&blank.quads, 8, &bytes(&[1.0, 1.0, 0.25]));
+    blank.queue.write_buffer(&blank.quads, 16, &bytes(&[0.5]));
+    blank.queue.write_buffer(&blank.quads, 16, &bytes(&[1.0]));
+    assert_eq!(draw(&blank, blank.encode(once(0..1)))(9, 9), [255, 0, 255, 255]);
+}

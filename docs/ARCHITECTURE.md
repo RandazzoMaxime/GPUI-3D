@@ -121,11 +121,13 @@ sequenceDiagram
 | **OpenGL** | `glFinish` after each presentation | `SwapBuffers` | the driver's |
 | **Metal** | Command buffers retain what they use | `CAMetalLayer`, `nextDrawable` | 3 |
 
-Two promises `native-gpu` keeps on every API, because the renderer counts on wgpu's:
+Three promises `native-gpu` keeps on every API, because the renderer counts on wgpu's:
 
 - `write_buffer` and `write_texture` take effect before the commands of the next `submit`,
   even commands recorded earlier. Each backend stages writes and runs them in a list of their
   own, just before the main one.
+- New buffers and textures are filled with zeros. The renderer leaves some of them unwritten
+  on purpose, and filtering reads past the edge of an image.
 - `vertex_index` and `instance_index` include the first vertex and first instance. Direct3D 12
   needs root constants for that, OpenGL a uniform.
 
@@ -169,7 +171,8 @@ anything else that differs by more than 2/255 on more than 0.2 % of the pixels f
 Hosted machines have no GPU, so this runs on software drivers. `tools/gpu-check.sh` does the
 same on yours.
 
-`native-gpu/tests/draw.rs` checks the promises above on each API, with no window.
+`native-gpu/tests/draw.rs` checks the promises above on each API, with no window. Upstream's own
+renderer tests run on the native Vulkan backend too.
 
 ## Adding a backend
 

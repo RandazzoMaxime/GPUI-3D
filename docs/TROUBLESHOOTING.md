@@ -72,6 +72,8 @@ and per API is on the benchmark page (see `.github/workflows/bench.yml`).
 STATUSTABLE
 
 - OpenGL uses WGL: Windows only.
+- When the GPU is lost (a driver reset or update), a wgpu build makes a new device and goes on.
+  A native build stops.
 - Text input on Android goes through NativeActivity: hardware keys work, the on-screen
   keyboard does not compose text.
 - Backdrop blur looks slightly different on Vulkan (premultiplied window) and on the others

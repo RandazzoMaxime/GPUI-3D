@@ -17,14 +17,14 @@
 //! Flip Y comme wgpu-hal : viewport de hauteur négative, shaders SPIR-V sans ajustement.
 
 use std::any::Any;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, CString};
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context as _, Result, anyhow};
-use ash::vk;
+use ash::vk::{self, Handle as _};
 use parking_lot::Mutex;
 
 use wgpu_types::{Backend, TextureFormat};
@@ -106,6 +106,8 @@ struct Recorder {
     pool: vk::CommandPool,
     command_buffer: vk::CommandBuffer,
     images: HashMap<u64, ImageUse>,
+    /// Buffers et textures déjà écrits depuis la dernière barrière.
+    written: HashSet<u64>,
     retained: Vec<Retained>,
     frame: Option<FrameSync>,
 }
@@ -169,6 +171,16 @@ fn color_range() -> vk::ImageSubresourceRange {
 }
 
 impl Recorder {
+    /// À appeler avant une copie vers `raw` : Vulkan n'ordonne pas deux copies vers la même
+    /// mémoire sans barrière.
+    fn before_write(&mut self, device: &ash::Device, raw: u64) {
+        if !self.written.insert(raw) {
+            global_barrier(device, self.command_buffer);
+            self.written.clear();
+            self.written.insert(raw);
+        }
+    }
+
     fn use_image(&mut self, device: &ash::Device, texture: &VkTexture, layout: vk::ImageLayout) {
         let inner = &texture.0;
         match self.images.get_mut(&inner.id) {
@@ -248,7 +260,14 @@ impl Shared {
                 )
                 .expect("begin command buffer");
         }
-        Recorder { pool, command_buffer, images: HashMap::new(), retained: Vec::new(), frame: None }
+        Recorder {
+            pool,
+            command_buffer,
+            images: HashMap::new(),
+            written: HashSet::new(),
+            retained: Vec::new(),
+            frame: None,
+        }
     }
 
     /// Relâche ce que le GPU a fini d'utiliser. Les `Arc` sont rendus à l'appelant, qui les
@@ -1003,7 +1022,7 @@ impl VulkanGpu {
                 flags |= vk_flag;
             }
         }
-        let size = size.max(4);
+        let size = size.max(1).next_multiple_of(4);
         // SAFETY: device valide ; libéré par `Drop for BufferInner`.
         unsafe {
             let raw = shared
@@ -1024,7 +1043,13 @@ impl VulkanGpu {
                 )
                 .unwrap_or_else(|error| panic!("mémoire du buffer « {label} » : {error}"));
             shared.device.bind_buffer_memory(raw, memory, 0).expect("bind buffer");
-            VkBuffer(Arc::new(BufferInner { shared: shared.clone(), raw, memory, size }))
+            let mut state = shared.state.lock();
+            let recorder = shared.uploads(&mut state);
+            recorder.before_write(&shared.device, raw.as_raw());
+            shared.device.cmd_fill_buffer(recorder.command_buffer, raw, 0, vk::WHOLE_SIZE, 0);
+            let buffer = VkBuffer(Arc::new(BufferInner { shared: shared.clone(), raw, memory, size }));
+            recorder.retained.push(buffer.0.clone());
+            buffer
         }
     }
 }
@@ -1100,6 +1125,7 @@ impl Gpu for VulkanGpu {
         let mut state = shared.state.lock();
         let (staging, staging_offset) = shared.staging_write(&mut state, data);
         let recorder = shared.uploads(&mut state);
+        recorder.before_write(&shared.device, buffer.0.raw.as_raw());
         let region = vk::BufferCopy { src_offset: staging_offset, dst_offset: offset, size: data.len() as u64 };
         // SAFETY: command buffer d'upload en enregistrement, sous le verrou d'état.
         unsafe { shared.device.cmd_copy_buffer(recorder.command_buffer, staging, buffer.0.raw, &[region]) };
@@ -1173,6 +1199,7 @@ impl Gpu for VulkanGpu {
             let mut state = shared.state.lock();
             let recorder = shared.uploads(&mut state);
             recorder.use_image(&shared.device, &texture, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+            recorder.before_write(&shared.device, raw.as_raw());
             shared.device.cmd_clear_color_image(
                 recorder.command_buffer,
                 raw,
@@ -1180,8 +1207,6 @@ impl Gpu for VulkanGpu {
                 &vk::ClearColorValue::default(),
                 &[color_range()],
             );
-            // Une écriture suivante dans le même layout ne poserait pas de barrière.
-            global_barrier(&shared.device, recorder.command_buffer);
             drop(state);
             texture
         }
@@ -1220,6 +1245,7 @@ impl Gpu for VulkanGpu {
         let (staging, staging_offset) = shared.staging_write(&mut state, data);
         let recorder = shared.uploads(&mut state);
         recorder.use_image(&shared.device, texture, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+        recorder.before_write(&shared.device, texture.0.raw.as_raw());
         let region = vk::BufferImageCopy::default()
             .buffer_offset(staging_offset)
             .image_subresource(
@@ -1837,7 +1863,6 @@ impl Gpu for VulkanGpu {
     }
 
     fn native_device(&self) -> Option<NativeDevice> {
-        use ash::vk::Handle as _;
         let shared = &self.0;
         Some(NativeDevice::Vulkan {
             instance: shared.instance.handle().as_raw(),
@@ -1849,7 +1874,6 @@ impl Gpu for VulkanGpu {
     }
 
     fn native_texture(texture: &VkTexture, view: &VkTextureView) -> Option<NativeTexture> {
-        use ash::vk::Handle as _;
         Some(NativeTexture::Vulkan { image: texture.0.raw.as_raw(), view: view.0.raw.as_raw() })
     }
 

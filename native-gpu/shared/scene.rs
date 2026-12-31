@@ -87,6 +87,25 @@ impl Quads {
             contents: &bytes,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
+        Some(Self::with_buffer(device, queue, quads))
+    }
+
+    /// The same scene over a buffer nobody wrote to.
+    #[allow(dead_code)] // The benchmark has no use for it.
+    pub fn with_blank_quads(self) -> Self {
+        let quads = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("blank"),
+            size: self.quads.size(),
+            usage: self.quads.usage(),
+            mapped_at_creation: false,
+        });
+        let (device, queue) = (self.device.clone(), self.queue.clone());
+        // Free the old memory first: the driver may hand the same back.
+        drop(self);
+        Self::with_buffer(device, queue, quads)
+    }
+
+    fn with_buffer(device: wgpu::Device, queue: wgpu::Queue, quads: wgpu::Buffer) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -117,7 +136,7 @@ impl Quads {
             texture_binding_view_dimension: None,
         });
         let pipeline = pipeline(&device, &layout);
-        Some(Self { device, queue, quads, target, layout, group, pipeline })
+        Self { device, queue, quads, target, layout, group, pipeline }
     }
 
     #[allow(dead_code)] // The test makes no second pipeline.
