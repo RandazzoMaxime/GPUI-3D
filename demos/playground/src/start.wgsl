@@ -8,6 +8,7 @@
 // See shell/src/prelude.wgsl.
 
 // Ink in water: noise bends the plane, noise again on the bent plane, then contour lines.
+// After Inigo Quilez's "Domain warping" and Evan Wallace's anti-aliased lines (see NOTICE).
 @fragment
 fn main_fs(in: Fullscreen) -> @location(0) vec4<f32> {
     let aspect = vec2<f32>(g.resolution.x / g.resolution.y, 1.0);

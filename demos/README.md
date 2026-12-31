@@ -14,3 +14,10 @@ cargo run --release -p demo-gallery
 
 Each demo is a crate with one dependency, a `lib.rs` you can copy, and its shaders. They run on
 every system wgpu runs on. Add `GPUI_3D_FEATURES=glass` for panels that blur the 3D behind them.
+
+## Credits
+
+These shaders stand on other people's work: afl_ext (ocean waves), Dave Hoskins (random numbers),
+Inigo Quilez (domain warping), Evan Wallace (contour lines), Dennis Gustafsson (depth of field) and
+Krzysztof Narkowicz (tone mapping). Links and licenses are in [NOTICE](../NOTICE). Something
+missing? Open an issue.

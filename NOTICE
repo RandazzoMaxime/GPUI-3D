@@ -26,11 +26,13 @@ vendor/wgpui/assets/fonts/lilex/
   Lilex. Copyright 2019 The Lilex Project Authors. SIL Open Font License 1.1
   (vendor/wgpui/assets/fonts/lilex/OFL.txt).
 
-Two functions in our shaders are adapted from MIT-licensed work:
+Parts of our shaders are adapted from MIT-licensed work:
   - wave_height in demos/ocean/src/ocean.wgsl, from "Very fast procedural ocean",
     Copyright (c) 2017-2024 afl_ext (https://www.shadertoy.com/view/MdXyzX);
   - hash31 in shell/src/prelude.wgsl, from "Hash without Sine",
-    Copyright (c) 2014 David Hoskins (https://www.shadertoy.com/view/4djSRW).
+    Copyright (c) 2014 David Hoskins (https://www.shadertoy.com/view/4djSRW);
+  - the bent noise in demos/playground/src/start.wgsl, from "Domain warping",
+    Copyright (c) Inigo Quilez (https://iquilezles.org/articles/warp/).
 
   Permission is hereby granted, free of charge, to any person obtaining a copy
   of this software and associated documentation files (the "Software"), to deal
@@ -52,3 +54,15 @@ Two functions in our shaders are adapted from MIT-licensed work:
 
 The tone mapping curve in shell/src/prelude.wgsl is Krzysztof Narkowicz's fit of
 ACES (public domain, CC0).
+
+The contour lines in demos/playground/src/start.wgsl are Evan Wallace's
+anti-aliased lines (CC0, https://madebyevan.com/shaders/grid/).
+
+The depth of field in demos/postfx/src/effects.wgsl follows the method Dennis
+Gustafsson describes in "Bokeh depth of field in a single pass"
+(https://blog.voxagon.se/2018/05/04/bokeh-depth-of-field-in-single-pass.html).
+
+The git history holds a first playground shader (commit f3db5bb, replaced in
+ab5e0b0) that closely follows kishimisu's "An introduction to Shader Art Coding"
+(https://www.shadertoy.com/view/mtyGWy). That version is not ours to license:
+0BSD does not cover it, and its author's terms apply.

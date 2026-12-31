@@ -22,3 +22,8 @@ let viewport = cx.new(|cx| Viewport::new(&Engine::new::<Ocean>("Ocean"), window,
 ```
 
 What to keep for your app: it is the smallest engine here, one pipeline and one draw. Start from it when your idea is a fullscreen shader.
+
+## Credits
+
+The waves are adapted from afl_ext's [Very fast procedural ocean](https://www.shadertoy.com/view/MdXyzX) (MIT). The
+colours come out through Krzysztof Narkowicz's [ACES curve](https://knarkowicz.wordpress.com/2016/01/06/aces-filmic-tone-mapping-curve/).

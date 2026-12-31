@@ -24,3 +24,7 @@ let viewport = cx.new(|cx| Viewport::new(&Engine::new::<Meadow>("Meadow"), windo
 What to keep for your app: `grass_vs` builds a blade from its instance number and bends it with `gust`. Give it your own `hill` function, or sample your terrain there, and the grass follows. `toon` turns any light into flat steps.
 
 On a small GPU, lower "Grass density" first.
+
+## Credits
+
+Its random numbers come from Dave Hoskins' [Hash without Sine](https://www.shadertoy.com/view/4djSRW) (MIT).
