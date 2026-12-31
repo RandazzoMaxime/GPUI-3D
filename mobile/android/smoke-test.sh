@@ -11,8 +11,8 @@ picture() { adb exec-out screencap -p > "frames/android-$1.png"; }
 
 adb install -r "$apk"
 adb logcat -c
-# The lightest engine: the emulator draws in software.
-adb shell setprop debug.gpui3d.env "GPUI3D_ENGINE=Shader"
+# The lightest engine: the emulator draws in software. Time stands still, so that pictures compare.
+adb shell "setprop debug.gpui3d.env 'GPUI3D_ENGINE=Shader GPUI3D_TIME=3'"
 adb shell am start -n $package/android.app.NativeActivity
 for _ in $(seq 60); do
     adb logcat -d -s gpui3d | grep -q "engine: frame 8 " && break
@@ -39,7 +39,8 @@ sleep 10
 alive "back on screen"
 picture resumed
 
-adb shell input swipe 300 900 700 1000 600
+# Along the Swirl slider, on the emulator's 320 x 640 screen.
+adb shell input swipe 160 293 280 293 600
 sleep 3
 alive "after a drag"
 picture dragged
@@ -48,3 +49,8 @@ adb logcat -d -s gpui3d | grep -v "wgpu_hal" | tail -40
 cargo run -q -p gpui3d-check -- picture frames/android-start.png
 cargo run -q -p gpui3d-check -- picture frames/android-resumed.png
 cargo run -q -p gpui3d-check -- picture frames/android-dragged.png
+cargo run -q -p gpui3d-check -- diff frames/android-start.png frames/android-resumed.png
+if cargo run -q -p gpui3d-check -- diff frames/android-start.png frames/android-dragged.png; then
+    echo "the finger moved nothing" >&2
+    exit 1
+fi

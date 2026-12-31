@@ -78,7 +78,7 @@ Every row runs in CI, on **software or virtual** GPUs. "Compared" means pixel by
 | Windows | Direct3D 12 | Native compared with wgpu |
 | Windows | OpenGL, Vulkan | Native compared with native Direct3D 12 |
 | macOS | Metal | Native compared with wgpu |
-| Android | wgpu on Vulkan | The gallery on its shader playground, in an emulator: starts, leaves the screen and comes back, takes a finger drag |
+| Android | wgpu on Vulkan | The gallery on its shader playground, in an emulator: starts, leaves the screen and comes back unchanged, a finger moves a slider |
 | iPhone, iPad | wgpu on Metal | The gallery on its shader playground, in a simulator: starts and draws. The build for a real device compiles |
 
 **Not tested:** a real graphics card (the `gpu` job is ready but needs a runner), a real phone
