@@ -16,6 +16,7 @@ and one windowing layer per system: there is no single GPU device to share with 
 ```bash
 tools/sync-upstream.sh           # or a commit
 cargo test --workspace
+(cd vendor/wgpui && cp ../../Cargo.lock . && cargo test --lib --no-default-features --features font-kit,vulkan,test-support)
 tools/gpu-check.sh               # draws with every API and compares
 ```
 

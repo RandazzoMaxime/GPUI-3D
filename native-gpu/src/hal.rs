@@ -189,6 +189,7 @@ pub(crate) trait Gpu: Sized + Send + Sync + 'static {
     fn gpu_specs(&self) -> GpuSpecs;
     fn min_uniform_offset_alignment(&self) -> u32;
 
+    /// Rempli de zéros, comme wgpu : le renderer compte dessus pour ce qu'il n'écrit pas.
     fn create_buffer(&self, label: &str, size: u64, usage: BufferUsage) -> Self::Buffer;
     fn create_buffer_init(&self, label: &str, contents: &[u8], usage: BufferUsage) -> Self::Buffer;
     fn buffer_size(buffer: &Self::Buffer) -> u64;

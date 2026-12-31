@@ -62,6 +62,24 @@ jobs:
         if: always()
         with: { name: frames-linux, path: frames }
 
+  # GPUI's own tests, drawn by our Vulkan backend instead of wgpu: they catch what a frame
+  # comparison misses, such as memory wgpu clears and Vulkan does not.
+  upstream-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/linux
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: vendor/wgpui, key: upstream-tests }
+      - working-directory: vendor/wgpui
+        run: |
+          cp ../../Cargo.lock .
+          # Skipped: recovering from a lost GPU, which only wgpu builds do.
+          xvfb-run -a cargo test --lib --no-default-features --features font-kit,vulkan,test-support -- \
+            --skip device_loss_tests \
+            --skip a_lost_device_stops_drawing_and_a_new_one_takes_over \
+            --skip a_window_moved_onto_a_new_device_draws_what_a_full_render_draws
+
   windows:
     runs-on: windows-2022
     env:

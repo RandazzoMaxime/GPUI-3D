@@ -21,7 +21,7 @@ use objc2::msg_send;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2_core_foundation::CGSize;
-use objc2_foundation::NSString;
+use objc2_foundation::{NSRange, NSString};
 use objc2_metal::*;
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use parking_lot::Mutex;
@@ -366,12 +366,19 @@ impl Gpu for MetalGpu {
     }
 
     fn create_buffer(&self, label: &str, size: u64, _usage: BufferUsage) -> MtlBuffer {
-        let size = size.max(4);
+        // `fillBuffer` va par 4 octets sur macOS.
+        let size = size.max(1).next_multiple_of(4);
         let raw = self
             .0
             .device
             .newBufferWithLength_options(size as usize, MTLResourceOptions::StorageModePrivate)
             .unwrap_or_else(|| panic!("buffer Metal « {label} »"));
+        let command_buffer = self.0.command_buffer();
+        let blit = command_buffer.blitCommandEncoder().expect("encodeur de copie Metal");
+        // SAFETY: plage égale au buffer entier.
+        unsafe { blit.fillBuffer_range_value(&raw, NSRange { location: 0, length: size as usize }, 0) };
+        blit.endEncoding();
+        command_buffer.commit();
         MtlBuffer(Arc::new(BufferInner { raw, size }))
     }
 

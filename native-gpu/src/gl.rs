@@ -696,7 +696,7 @@ impl Gpu for GlGpu {
         let name = unsafe {
             let gl = &section.shared.gl;
             let name = gl.create_named_buffer().unwrap_or_else(|error| panic!("buffer OpenGL « {label} » : {error}"));
-            gl.named_buffer_storage(name, size as i32, None, glow::DYNAMIC_STORAGE_BIT);
+            gl.named_buffer_storage(name, size as i32, Some(&vec![0; size as usize]), glow::DYNAMIC_STORAGE_BIT);
             name
         };
         GlBuffer(Arc::new(BufferInner { shared: self.0.clone(), name, size }))
