@@ -10,6 +10,22 @@
 
 extern crate self as gpui;
 
+// GPUI-3D: a native build puts its own wgpu-shaped crate under the `wgpu` name, for every
+// module below.
+#[cfg(all(
+    not(feature = "wgpu"),
+    any(feature = "vulkan", feature = "dx12", feature = "opengl", feature = "metal")
+))]
+extern crate gpui3d_native_gpu as wgpu;
+#[cfg(not(any(
+    feature = "wgpu",
+    feature = "vulkan",
+    feature = "dx12",
+    feature = "opengl",
+    feature = "metal"
+)))]
+compile_error!("GPUI needs something to draw with: enable `wgpu`, or one of `vulkan`, `dx12`, `opengl`, `metal`");
+
 /// Frame-stage scope: feeds both the crates.io `profiling` frontend (Tracy) and
 /// the embedder span profiler installed via `render_stats::set_scope_hook`.
 /// Textually before every `mod`, so all modules below can use it.

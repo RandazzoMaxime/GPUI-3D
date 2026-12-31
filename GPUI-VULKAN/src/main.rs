@@ -415,5 +415,5 @@ fn create_pipeline(device: &ash::Device, render_pass: vk::RenderPass, layout: vk
 }
 
 fn main() {
-    gpui3d_shell::run::<VulkanCube>("Vulkan natif", Ui::Vulkan);
+    gpui3d_shell::run::<VulkanCube>("GPUI-3D", Ui::Vulkan);
 }

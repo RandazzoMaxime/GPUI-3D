@@ -552,6 +552,8 @@ impl SurfaceRegistry {
         let view1 = tex1.create_view(&wgpu::TextureViewDescriptor::default());
         let view2 = tex2.create_view(&wgpu::TextureViewDescriptor::default());
 
+        crate::init_surface_textures(device, [&tex0, &tex1, &tex2]);
+
         TripleBuffer {
             textures: [tex0, tex1, tex2],
             views: [view0, view1, view2],

@@ -9,7 +9,8 @@ authors = [
 ]
 description = "A community fork of Zed's GPU-accelerated UI framework"
 repository = "https://github.com/gpui-ce/gpui-ce"
-publish = true
+# GPUI-3D: a modified fork, never published under the gpui-ce name.
+publish = false
 license = "Apache-2.0"
 homepage = "https://gpui-ce.github.io/"
 readme = "README.md"
@@ -18,7 +19,14 @@ categories = ["gui"]
 autoexamples = false
 
 [features]
-default = ["font-kit"]
+default = ["font-kit", "wgpu"]
+# GPUI-3D: what draws the UI. `wgpu`, or one native API and no wgpu in the binary
+# (`gpui3d-native-gpu` then stands in for the `wgpu` crate). `wgpu` wins when both are on.
+wgpu = ["dep:wgpu"]
+vulkan = ["dep:gpui3d-native-gpu", "gpui3d-native-gpu/vulkan"]
+dx12 = ["dep:gpui3d-native-gpu", "gpui3d-native-gpu/dx12"]
+opengl = ["dep:gpui3d-native-gpu", "gpui3d-native-gpu/opengl"]
+metal = ["dep:gpui3d-native-gpu", "gpui3d-native-gpu/metal"]
 test-support = [
     "leak-detection",
     "collections/test-support",
@@ -26,7 +34,7 @@ test-support = [
 ]
 inspector = ["gpui_macros/inspector"]
     leak-detection = ["backtrace"]
-    flamegraph = ["dep:bincode"]
+    flamegraph = ["dep:bincode", "wgpu"]
     profile-tracy = ["profiling/profile-with-tracy"]
 
 [lib]
@@ -99,10 +107,12 @@ ordered-float = "5.3.0"
 wasm-bindgen = { version = "0.2", optional = true }
 wasm-bindgen-futures = { version = "0.4", optional = true }
 
+gpui3d-native-gpu = { path = "../../native-gpu", optional = true }
+
 [target.'cfg(target_family = "wasm")'.dependencies]
 getrandom = { version = "0.4", features = ["wasm_js"] }
 winit = "0.30.12"
-wgpu = { version = "31", default-features = false, features = [
+wgpu = { version = "31", optional = true, default-features = false, features = [
     "std",
     "web",
     "webgpu",
@@ -122,7 +132,7 @@ web-time = "1.0"
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 clipboard-rs = { version = "0.3.5", default-features = false, features = ["image", "wayland"] }
 winit = "0.30.12"
-wgpu = { version = "31", default-features = false, features = [
+wgpu = { version = "31", optional = true, default-features = false, features = [
     "web",
     "webgpu",
     "dx12",
@@ -428,11 +438,6 @@ single_range_in_vec_init = "allow"
 too_many_arguments = "allow"
 large_enum_variant = "allow"
 nonminimal_bool = "allow"
-
-[[test]]
-name = "dll_ui_stress"
-path = "tests/dll_ui_stress.rs"
-required-features = ["test-support"]
 
 [[example]]
 name = "accessible_button"

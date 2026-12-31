@@ -4,9 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+description = "The GPUI window, orbit camera, sliders and render thread every GPUI-3D engine plugs into."
 
 [features]
-# Backend du renderer de l'UI : wgpu (abstraction multi-API) ou natif (Vulkan, D3D12, OpenGL, Metal).
+# What draws the UI: wgpu (many APIs behind one), or one native API and no wgpu in the binary.
 wgpu = ["gpui/wgpu", "dep:wgpu"]
 vulkan = ["gpui/vulkan"]
 dx12 = ["gpui/dx12"]
@@ -17,3 +18,4 @@ metal = ["gpui/metal"]
 gpui.workspace = true
 wgpu = { workspace = true, optional = true }
 glam.workspace = true
+log = "0.4"
