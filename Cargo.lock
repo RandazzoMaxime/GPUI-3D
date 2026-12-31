@@ -1882,6 +1882,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpui3d-check"
+version = "0.2.0"
+dependencies = [
+ "image",
+]
+
+[[package]]
 name = "gpui3d-native-gpu"
 version = "0.2.0"
 dependencies = [
@@ -1897,6 +1904,7 @@ dependencies = [
  "objc2-metal 0.3.2",
  "objc2-quartz-core 0.3.2",
  "parking_lot",
+ "pollster 1.0.3",
  "raw-window-handle",
  "wgpu-types",
  "windows 0.62.2",

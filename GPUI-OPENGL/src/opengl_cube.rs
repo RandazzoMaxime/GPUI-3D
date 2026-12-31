@@ -8,7 +8,9 @@
 use std::collections::HashMap;
 use std::ffi::{CString, c_void};
 
-use gpui3d_shell::{CLEAR_COLOR, CUBE_INDICES, CUBE_VERTICES, NativeBackBuffer, NativeDevice, NativeTexture, Renderer, Scene, Surface};
+use gpui3d_shell::{
+    CLEAR_COLOR, CUBE_INDICES, CUBE_VERTICES, NativeBackBuffer, NativeDevice, NativeTexture, Renderer, Scene, Surface,
+};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetDC, HDC, ReleaseDC};
 use windows::Win32::Graphics::OpenGL::*;
@@ -163,8 +165,21 @@ impl Wgl {
                 ..Default::default()
             };
             RegisterClassW(&class);
-            let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("gpui3d-gl"), w!("gpui3d-gl"), WS_POPUP, 0, 0, 1, 1, None, None, Some(instance.into()), None)
-                .expect("fenêtre cachée WGL");
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("gpui3d-gl"),
+                w!("gpui3d-gl"),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                Some(instance.into()),
+                None,
+            )
+            .expect("fenêtre cachée WGL");
             let hdc = GetDC(Some(hwnd));
             let mut pfd = PIXELFORMATDESCRIPTOR::default();
             DescribePixelFormat(hdc, pixel_format, size_of::<PIXELFORMATDESCRIPTOR>() as u32, Some(&mut pfd));
@@ -174,8 +189,9 @@ impl Wgl {
             let legacy = wglCreateContext(hdc).expect("contexte OpenGL");
             wglMakeCurrent(hdc, legacy).expect("contexte OpenGL courant");
             type CreateContextAttribs = unsafe extern "system" fn(HDC, HGLRC, *const i32) -> HGLRC;
-            let create: CreateContextAttribs =
-                std::mem::transmute(wglGetProcAddress(s!("wglCreateContextAttribsARB")).expect("WGL_ARB_create_context"));
+            let create: CreateContextAttribs = std::mem::transmute(
+                wglGetProcAddress(s!("wglCreateContextAttribsARB")).expect("WGL_ARB_create_context"),
+            );
             const DEBUG_BIT: i32 = if cfg!(debug_assertions) { 0x0001 } else { 0 };
             // MAJOR, MINOR, PROFILE_MASK = CORE, FLAGS.
             let attribs = [0x2091, 4, 0x2092, 5, 0x9126, 0x0001, 0x2094, DEBUG_BIT, 0];
@@ -230,17 +246,28 @@ fn create_program(gl: &gl::Gl) -> u32 {
             gl.CompileShader(shader);
             let mut ok = 0;
             gl.GetShaderiv(shader, gl::COMPILE_STATUS, &mut ok);
-            assert!(ok != 0, "GLSL : {}", info_log(|len, buf| gl.GetShaderInfoLog(shader, len, std::ptr::null_mut(), buf)));
+            assert!(
+                ok != 0,
+                "GLSL : {}",
+                info_log(|len, buf| gl.GetShaderInfoLog(shader, len, std::ptr::null_mut(), buf))
+            );
             shader
         };
-        let (vs, fs) = (shader(gl::VERTEX_SHADER, include_str!("cube.vert")), shader(gl::FRAGMENT_SHADER, include_str!("cube.frag")));
+        let (vs, fs) = (
+            shader(gl::VERTEX_SHADER, include_str!("cube.vert")),
+            shader(gl::FRAGMENT_SHADER, include_str!("cube.frag")),
+        );
         let program = gl.CreateProgram();
         gl.AttachShader(program, vs);
         gl.AttachShader(program, fs);
         gl.LinkProgram(program);
         let mut ok = 0;
         gl.GetProgramiv(program, gl::LINK_STATUS, &mut ok);
-        assert!(ok != 0, "édition de liens GLSL : {}", info_log(|len, buf| gl.GetProgramInfoLog(program, len, std::ptr::null_mut(), buf)));
+        assert!(
+            ok != 0,
+            "édition de liens GLSL : {}",
+            info_log(|len, buf| gl.GetProgramInfoLog(program, len, std::ptr::null_mut(), buf))
+        );
         gl.DeleteShader(vs);
         gl.DeleteShader(fs);
         program

@@ -1766,6 +1766,8 @@ pub struct WgpuRenderer {
     surface_health: SurfaceHealth,
     needs_full_redraw: bool,
     headless_target: Option<wgpu::Texture>,
+    #[cfg(not(target_family = "wasm"))]
+    frame_dump: crate::frame_dump::FrameDump,
     surface_configuration: wgpu::SurfaceConfiguration,
     /// Whether the pipelines and shaders write premultiplied colour. Fixed when
     /// they are built; the swapchain's composite alpha mode is chosen on its own
@@ -2373,6 +2375,8 @@ impl WgpuRenderer {
             surface_health: SurfaceHealth::default(),
             needs_full_redraw: true,
             headless_target: None,
+            #[cfg(not(target_family = "wasm"))]
+            frame_dump: Default::default(),
             surface_configuration,
             default_present_mode: present_mode,
             uncapped_present_mode,
@@ -4816,6 +4820,11 @@ impl WgpuRenderer {
             crate::present_timing::record(present_started.elapsed(), surface_frames_shown);
         }
         drop(queue_use);
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(path) = self.frame_dump.due() {
+            let (width, height) = self.frame_size();
+            crate::frame_dump::write(path, width, height, self.read_back_presented());
+        }
 
         self.needs_full_redraw = false;
 

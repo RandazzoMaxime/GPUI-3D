@@ -8,14 +8,13 @@ use std::sync::{Arc, OnceLock};
 use parking_lot::Mutex;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 pub use wgpu_types::{
-    AdapterInfo, AddressMode, Backend, BackendOptions, Backends, BindGroupLayoutEntry, BindingType,
-    BlendState, BufferBindingType, BufferUsages, COPY_BUFFER_ALIGNMENT, COPY_BYTES_PER_ROW_ALIGNMENT, Color,
-    ColorTargetState, ColorWrites, CompositeAlphaMode, DeviceLostReason, DeviceType, DynamicOffset,
-    ExperimentalFeatures, Extent3d, Features, FilterMode, InstanceDescriptor, InstanceFlags, Limits, MapMode,
-    MemoryBudgetThresholds, MultisampleState, Origin3d, PollError, PollStatus, PowerPreference, PresentMode,
-    PrimitiveState, PrimitiveTopology, SamplerBindingType, ShaderStages, SurfaceCapabilities, SurfaceColorSpace,
-    TexelCopyBufferLayout, TextureAspect, TextureComponentSwizzle, TextureDimension, TextureFormat,
-    TextureSampleType, TextureUsages, TextureViewDimension,
+    AdapterInfo, AddressMode, Backend, BackendOptions, Backends, BindGroupLayoutEntry, BindingType, BlendState,
+    BufferBindingType, BufferUsages, COPY_BUFFER_ALIGNMENT, COPY_BYTES_PER_ROW_ALIGNMENT, Color, ColorTargetState,
+    ColorWrites, CompositeAlphaMode, DeviceLostReason, DeviceType, DynamicOffset, ExperimentalFeatures, Extent3d,
+    Features, FilterMode, InstanceDescriptor, InstanceFlags, Limits, MapMode, MemoryBudgetThresholds, MultisampleState,
+    Origin3d, PollError, PollStatus, PowerPreference, PresentMode, PrimitiveState, PrimitiveTopology,
+    SamplerBindingType, ShaderStages, SurfaceCapabilities, SurfaceColorSpace, TexelCopyBufferLayout, TextureAspect,
+    TextureComponentSwizzle, TextureDimension, TextureFormat, TextureSampleType, TextureUsages, TextureViewDimension,
 };
 
 use crate::hal::{self, Gpu};
@@ -26,11 +25,7 @@ use crate::{GpuSpecs, NativeDevice, NativeTexture, PresentPolicy};
 type Native = crate::metal::MetalGpu;
 #[cfg(all(feature = "dx12", windows))]
 type Native = crate::d3d12::D3d12Gpu;
-#[cfg(all(
-    feature = "vulkan",
-    not(all(feature = "metal", target_os = "macos")),
-    not(all(feature = "dx12", windows))
-))]
+#[cfg(all(feature = "vulkan", not(all(feature = "metal", target_os = "macos")), not(all(feature = "dx12", windows))))]
 type Native = crate::vulkan::VulkanGpu;
 #[cfg(all(feature = "opengl", windows, not(feature = "dx12"), not(feature = "vulkan")))]
 type Native = crate::gl::GlGpu;
@@ -89,10 +84,7 @@ impl Instance {
     }
 
     fn gpu(&self) -> Result<Native, Error> {
-        self.gpu
-            .get_or_init(|| Native::open().map_err(|error| format!("{error:#}")))
-            .clone()
-            .map_err(Error)
+        self.gpu.get_or_init(|| Native::open().map_err(|error| format!("{error:#}"))).clone().map_err(Error)
     }
 
     /// The one adapter this build can use, or none (the reason is logged).
@@ -171,9 +163,13 @@ impl Device {
         Features::empty()
     }
 
-    /// Nothing to drive: each backend reclaims what the GPU finished at its next submission,
-    /// and a readback is complete when `submit` returns.
-    pub fn poll(&self, _poll: PollType) -> Result<PollStatus, PollError> {
+    /// `Wait` waits for everything submitted. `Poll` has nothing to drive: each backend
+    /// reclaims what the GPU finished at its next submission, and a readback is complete
+    /// when `submit` returns.
+    pub fn poll(&self, poll: PollType) -> Result<PollStatus, PollError> {
+        if !matches!(poll, PollType::Poll) {
+            self.gpu.wait();
+        }
         Ok(PollStatus::QueueEmpty)
     }
 
@@ -206,8 +202,7 @@ impl Device {
         let format = Native::format(desc.format)
             .unwrap_or_else(|| panic!("{:?} is not a format native backends handle", desc.format));
         let (width, height) = (desc.size.width.max(1), desc.size.height.max(1));
-        let raw =
-            self.gpu.create_texture(desc.label.unwrap_or(""), width, height, format, texture_usage(desc.usage));
+        let raw = self.gpu.create_texture(desc.label.unwrap_or(""), width, height, format, texture_usage(desc.usage));
         Texture { image: Image::Texture(raw), width, height, format: desc.format, usage: desc.usage }
     }
 
@@ -251,8 +246,8 @@ impl Device {
     pub fn create_render_pipeline(&self, desc: &RenderPipelineDescriptor<'_>) -> RenderPipeline {
         let label = desc.label.unwrap_or("pipeline");
         let fragment = desc.fragment.as_ref().unwrap_or_else(|| panic!("{label}: no fragment stage"));
-        let target = (fragment.targets.first().and_then(Option::as_ref))
-            .unwrap_or_else(|| panic!("{label}: no colour target"));
+        let target =
+            (fragment.targets.first().and_then(Option::as_ref)).unwrap_or_else(|| panic!("{label}: no colour target"));
         let layouts: Vec<_> = desc.layout.iter().flat_map(|layout| layout.0.iter().map(Arc::as_ref)).collect();
         RenderPipeline(self.gpu.create_pipeline(&hal::PipelineDesc {
             label,
@@ -703,7 +698,12 @@ impl RenderPass<'_> {
         Native::set_pipeline(&mut self.0, &pipeline.0);
     }
 
-    pub fn set_bind_group<'a>(&mut self, index: u32, group: impl Into<Option<&'a BindGroup>>, offsets: &[DynamicOffset]) {
+    pub fn set_bind_group<'a>(
+        &mut self,
+        index: u32,
+        group: impl Into<Option<&'a BindGroup>>,
+        offsets: &[DynamicOffset],
+    ) {
         if let Some(group) = group.into() {
             Native::set_bind_group(&mut self.0, index, &group.0, offsets);
         }

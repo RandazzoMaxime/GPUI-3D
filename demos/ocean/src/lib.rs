@@ -34,6 +34,13 @@ impl Renderer for Ocean {
     }
 
     fn camera() -> OrbitCamera {
-        OrbitCamera { yaw: 0.35, pitch: 0.12, distance: 6.0, target: [0.0, 1.0, 0.0], min_pitch: 0.02, ..Default::default() }
+        OrbitCamera {
+            yaw: 0.35,
+            pitch: 0.12,
+            distance: 6.0,
+            target: [0.0, 1.0, 0.0],
+            min_pitch: 0.02,
+            ..Default::default()
+        }
     }
 }

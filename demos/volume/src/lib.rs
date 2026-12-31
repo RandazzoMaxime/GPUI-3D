@@ -98,7 +98,9 @@ fn noise(p: [f32; 3]) -> f32 {
 }
 
 fn hash(x: i32, y: i32, z: i32) -> f32 {
-    let mut h = (x as u32).wrapping_mul(0x8da6_b343) ^ (y as u32).wrapping_mul(0xd816_3841) ^ (z as u32).wrapping_mul(0xcb1a_b31f);
+    let mut h = (x as u32).wrapping_mul(0x8da6_b343)
+        ^ (y as u32).wrapping_mul(0xd816_3841)
+        ^ (z as u32).wrapping_mul(0xcb1a_b31f);
     h = (h ^ h >> 13).wrapping_mul(0x5bd1_e995);
     (h ^ h >> 15) as f32 / u32::MAX as f32
 }

@@ -102,14 +102,20 @@ impl ShaderModule {
                 (entry.name.clone(), resources)
             })
             .collect();
-        let options =
-            msl::Options { lang_version: (2, 4), per_entry_point_map, fake_missing_bindings: false, ..Default::default() };
+        let options = msl::Options {
+            lang_version: (2, 4),
+            per_entry_point_map,
+            fake_missing_bindings: false,
+            ..Default::default()
+        };
         let (source, translation) =
             msl::write_string(&self.module, &self.info, &options, &msl::PipelineOptions::default())
                 .unwrap_or_else(|error| panic!("{} vers MSL : {error:?}", self.label));
         let names = entries.map(|entry| {
             let index = self.index(entry);
-            translation.entry_point_names[index].clone().unwrap_or_else(|error| panic!("{}::{entry} : {error:?}", self.label))
+            translation.entry_point_names[index]
+                .clone()
+                .unwrap_or_else(|error| panic!("{}::{entry} : {error:?}", self.label))
         });
         (source, names)
     }

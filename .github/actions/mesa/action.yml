@@ -1,0 +1,24 @@
+name: Mesa on Windows
+description: Software OpenGL 4.5 and Vulkan 1.3, for runners with no GPU.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        VERSION: 25.2.3
+      run: |
+        curl -fsSL -o mesa.7z "https://github.com/pal1000/mesa-dist-win/releases/download/$VERSION/mesa3d-$VERSION-release-msvc.7z"
+        7z x -y -o"$RUNNER_TEMP/mesa" mesa.7z > /dev/null
+        rm mesa.7z
+        # Windows loads opengl32.dll from the folder of the program first.
+        for folder in target/debug target/debug/deps target/release target/release/deps; do
+          mkdir -p "$folder"
+          cp "$RUNNER_TEMP"/mesa/x64/{opengl32,libgallium_wgl}.dll "$folder"
+        done
+        echo "VK_DRIVER_FILES=$(cygpath -w "$RUNNER_TEMP/mesa/x64/lvp_icd.x86_64.json")" >> "$GITHUB_ENV"
+        # The Vulkan loader itself is not part of Windows.
+        curl -fsSL -o runtime.zip https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-runtime-components.zip
+        7z x -y -o"$RUNNER_TEMP/vulkan" runtime.zip > /dev/null
+        rm runtime.zip
+        loader=$(find "$RUNNER_TEMP/vulkan" -path '*x64*' -name vulkan-1.dll | head -1)
+        for folder in target/debug target/debug/deps target/release target/release/deps; do cp "$loader" "$folder"; done

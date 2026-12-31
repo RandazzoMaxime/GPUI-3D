@@ -4,7 +4,9 @@
 //! fullscreen pass with the same four inputs, so adding one is a shader and one line in
 //! `render`.
 
-use gpui3d_shell::gpu::{DEPTH_FORMAT, Gpu, HDR_FORMAT, PipelineSpec, Target, bind, depth_texture, layout, sampler, texture};
+use gpui3d_shell::gpu::{
+    DEPTH_FORMAT, Gpu, HDR_FORMAT, PipelineSpec, Target, bind, depth_texture, layout, sampler, texture,
+};
 use gpui3d_shell::{OrbitCamera, Renderer, Scene, Slider, Surface, wgpu};
 
 /// `SLICES * RINGS * 6` and `SIDE²` in the shader.

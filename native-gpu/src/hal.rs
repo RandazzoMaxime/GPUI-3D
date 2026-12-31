@@ -106,7 +106,7 @@ pub(crate) enum BindResource<'a, G: Gpu> {
     Buffer {
         buffer: &'a G::Buffer,
         offset: u64,
-            size: Option<u64>,
+        size: Option<u64>,
     },
     Texture(&'a G::TextureView),
     /// D3D12 n'a qu'un sampler, dans son tas.
@@ -274,6 +274,9 @@ pub(crate) trait Gpu: Sized + Send + Sync + 'static {
     fn copy_texture_to_frame(encoder: &mut Self::Encoder, source: &Self::Texture, frame: &Self::Frame);
     fn submit(&self, encoder: Self::Encoder);
     fn present(&self, frame: Self::Frame);
+
+    /// Attend que le GPU ait fini tout ce qui a été soumis.
+    fn wait(&self);
 
     /// Efface les tampons d'une surface 3D et les laisse dans l'état « échantillonné »
     /// que les moteurs externes attendent entre deux trames.
