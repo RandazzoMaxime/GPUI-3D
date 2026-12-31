@@ -87,6 +87,11 @@ impl Instance {
         self.gpu.get_or_init(|| Native::open().map_err(|error| format!("{error:#}"))).clone().map_err(Error)
     }
 
+    /// Why there is no adapter, when there is none.
+    pub fn unavailable(&self) -> Option<String> {
+        self.gpu().err().map(|error| error.to_string())
+    }
+
     /// The one adapter this build can use, or none (the reason is logged).
     pub fn enumerate_adapters(&self, _backends: Backends) -> impl Future<Output = Vec<Adapter>> {
         ready(match self.gpu() {

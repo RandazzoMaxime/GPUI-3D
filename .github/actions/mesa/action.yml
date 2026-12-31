@@ -16,6 +16,7 @@ runs:
           cp "$RUNNER_TEMP"/mesa/x64/{opengl32,libgallium_wgl}.dll "$folder"
         done
         echo "VK_DRIVER_FILES=$(cygpath -w "$RUNNER_TEMP/mesa/x64/lvp_icd.x86_64.json")" >> "$GITHUB_ENV"
+        echo "GALLIUM_DRIVER=llvmpipe" >> "$GITHUB_ENV"
         # The Vulkan loader itself is not part of Windows.
         curl -fsSL -o runtime.zip https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-runtime-components.zip
         7z x -y -o"$RUNNER_TEMP/vulkan" runtime.zip > /dev/null

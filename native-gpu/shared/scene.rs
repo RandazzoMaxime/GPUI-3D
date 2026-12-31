@@ -30,7 +30,10 @@ pub struct Quads {
 pub fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapter = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all())).into_iter().next();
-    assert!(adapter.is_some() || std::env::var_os("GPUI3D_REQUIRE_GPU").is_none(), "no GPU for this API");
+    if let Some(reason) = instance.unavailable() {
+        assert!(std::env::var_os("GPUI3D_REQUIRE_GPU").is_none(), "no GPU for this API: {reason}");
+        eprintln!("no GPU for this API: {reason}");
+    }
     let adapter = adapter?;
     let info = adapter.get_info();
     eprintln!("{:?}: {} ({})", info.backend, info.name, info.driver);
