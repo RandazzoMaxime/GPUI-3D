@@ -7,12 +7,7 @@
 //! vertex buffers, no compute. To draw your own 3D, take the native handles from
 //! [`Device::native_device`] and [`Texture::native`].
 
-#[cfg(any(
-    feature = "vulkan",
-    all(feature = "dx12", windows),
-    all(feature = "opengl", windows),
-    all(feature = "metal", target_os = "macos")
-))]
+#[cfg(has_backend)]
 mod api;
 mod hal;
 mod shader;
@@ -26,19 +21,9 @@ mod metal;
 #[cfg(feature = "vulkan")]
 mod vulkan;
 
-#[cfg(any(
-    feature = "vulkan",
-    all(feature = "dx12", windows),
-    all(feature = "opengl", windows),
-    all(feature = "metal", target_os = "macos")
-))]
+#[cfg(has_backend)]
 pub use api::*;
-#[cfg(any(
-    feature = "vulkan",
-    all(feature = "dx12", windows),
-    all(feature = "opengl", windows),
-    all(feature = "metal", target_os = "macos")
-))]
+#[cfg(has_backend)]
 pub mod util;
 
 /// Ce que le pilote dit de lui-même.
@@ -63,30 +48,15 @@ pub(crate) enum PresentPolicy {
 pub enum NativeDevice {
     /// The compositor's `id<MTLDevice>` and `id<MTLCommandQueue>`. Same queue, so
     /// submission order is execution order.
-    Metal {
-        device: *mut std::ffi::c_void,
-        queue: *mut std::ffi::c_void,
-    },
+    Metal { device: *mut std::ffi::c_void, queue: *mut std::ffi::c_void },
     /// Raw handles (`vk::Handle::as_raw`). Every submission on `queue` happens under
     /// [`Device::native_queue_lock`].
-    Vulkan {
-        instance: u64,
-        physical_device: u64,
-        device: u64,
-        queue: u64,
-        queue_family_index: u32,
-    },
+    Vulkan { instance: u64, physical_device: u64, device: u64, queue: u64, queue_family_index: u32 },
     /// Borrowed `ID3D12Device*` and the compositor's `ID3D12CommandQueue*`.
-    Dx12 {
-        device: *mut std::ffi::c_void,
-        queue: *mut std::ffi::c_void,
-    },
+    Dx12 { device: *mut std::ffi::c_void, queue: *mut std::ffi::c_void },
     /// The UI's `HGLRC`. Create a context sharing with it, under
     /// [`Device::native_queue_lock`], on a window with `pixel_format`.
-    OpenGl {
-        context: *mut std::ffi::c_void,
-        pixel_format: i32,
-    },
+    OpenGl { context: *mut std::ffi::c_void, pixel_format: i32 },
 }
 
 // SAFETY: poignées opaques. MTLDevice, MTLCommandQueue, ID3D12Device et ID3D12CommandQueue

@@ -11,9 +11,9 @@ mod cube;
 #[cfg(feature = "wgpu")]
 pub mod gpu;
 mod render_thread;
-mod slider;
 #[cfg(feature = "image")]
 pub mod slices;
+mod slider;
 mod ui;
 mod view;
 

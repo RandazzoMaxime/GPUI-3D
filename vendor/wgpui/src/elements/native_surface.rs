@@ -83,3 +83,9 @@ pub(crate) fn init_surface_textures(_device: &wgpu::Device, _textures: [&wgpu::T
     #[cfg(not(feature = "wgpu"))]
     _device.init_surface_textures(_textures);
 }
+
+/// GPUI-3D: the argument of `device().poll` that waits for the GPU, whichever crate is
+/// behind the name `wgpu`.
+pub fn wait_for_gpu() -> wgpu::PollType {
+    wgpu::PollType::Wait { submission_index: None, timeout: None }
+}

@@ -87,6 +87,8 @@ pub mod prelude;
 pub mod present_timing;
 pub mod debug_ui_stall;
 pub mod compositor_thread;
+#[cfg(not(target_family = "wasm"))]
+mod frame_dump;
 mod frame_packet;
 mod queue;
 pub mod render_stats;

@@ -133,7 +133,8 @@ mod tests {
 
     #[test]
     fn sliders_come_from_the_comments() {
-        let source = "//@ slider Wave height 0 2 0.5\n//@ slider Broken 0 x 1\n//@ slider Empty 1 1 1\n// slider No 0 1 0";
+        let source =
+            "//@ slider Wave height 0 2 0.5\n//@ slider Broken 0 x 1\n//@ slider Empty 1 1 1\n// slider No 0 1 0";
         let sliders = read_sliders(source);
         assert_eq!(sliders.len(), 1, "malformed lines and empty ranges are skipped");
         assert_eq!(sliders[0].label, "Wave height");

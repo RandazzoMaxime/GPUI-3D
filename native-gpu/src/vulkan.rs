@@ -30,8 +30,8 @@ use parking_lot::Mutex;
 use wgpu_types::{Backend, TextureFormat};
 
 use crate::hal::{
-    Acquire, BindEntry, BindResource, BindingKind, Blend, BufferUsage, Gpu, LayoutEntry, LoadOp,
-    PassDesc, PipelineDesc, ShaderStages, TextureUsage, Topology,
+    Acquire, BindEntry, BindResource, BindingKind, Blend, BufferUsage, Gpu, LayoutEntry, LoadOp, PassDesc,
+    PipelineDesc, ShaderStages, TextureUsage, Topology,
 };
 use crate::{GpuSpecs, NativeDevice, NativeTexture, PresentPolicy};
 
@@ -165,10 +165,7 @@ fn global_barrier(device: &ash::Device, command_buffer: vk::CommandBuffer) {
 }
 
 fn color_range() -> vk::ImageSubresourceRange {
-    vk::ImageSubresourceRange::default()
-        .aspect_mask(vk::ImageAspectFlags::COLOR)
-        .level_count(1)
-        .layer_count(1)
+    vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1)
 }
 
 impl Recorder {
@@ -322,10 +319,9 @@ impl Shared {
                 )
                 .expect("allocation du staging");
             self.device.bind_buffer_memory(buffer, memory, 0).expect("bind staging");
-            let mapped = self
-                .device
-                .map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
-                .expect("map staging") as *mut u8;
+            let mapped =
+                self.device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()).expect("map staging")
+                    as *mut u8;
             StagingChunk { buffer, memory, mapped, size, used: 0 }
         }
     }
@@ -602,11 +598,7 @@ impl Drop for VkEncoder {
         // SAFETY: command buffer jamais soumis.
         unsafe {
             if self.shared.device.end_command_buffer(recorder.command_buffer).is_ok()
-                && self
-                    .shared
-                    .device
-                    .reset_command_pool(recorder.pool, vk::CommandPoolResetFlags::empty())
-                    .is_ok()
+                && self.shared.device.reset_command_pool(recorder.pool, vk::CommandPoolResetFlags::empty()).is_ok()
             {
                 self.shared.state.lock().free_command_buffers.push((recorder.pool, recorder.command_buffer));
             }
@@ -849,9 +841,9 @@ fn allocate_descriptor_set(
     state.descriptor_pools.push(pool);
     // SAFETY: pool neuf, synchronisé par le verrou d'état.
     let sets = unsafe {
-        shared
-            .device
-            .allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts))
+        shared.device.allocate_descriptor_sets(
+            &vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts),
+        )
     }?;
     Ok((pool, sets[0]))
 }
@@ -920,7 +912,8 @@ impl VulkanGpu {
                 }
                 // SAFETY: handle issu de l'instance.
                 let families = unsafe { instance.get_physical_device_queue_family_properties(physical_device) };
-                let family = families.iter().position(|family| family.queue_flags.contains(vk::QueueFlags::GRAPHICS))?;
+                let family =
+                    families.iter().position(|family| family.queue_flags.contains(vk::QueueFlags::GRAPHICS))?;
                 Some((physical_device, properties, family as u32))
             })
             .collect();
@@ -950,7 +943,8 @@ impl VulkanGpu {
             device_extensions.push(ash::khr::portability_subset::NAME.as_ptr());
         }
         let priorities = [1.0];
-        let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(queue_family).queue_priorities(&priorities)];
+        let queues =
+            [vk::DeviceQueueCreateInfo::default().queue_family_index(queue_family).queue_priorities(&priorities)];
         let mut vulkan12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
         let mut vulkan13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
         // SAFETY: descripteurs valides pendant l'appel.
@@ -971,8 +965,9 @@ impl VulkanGpu {
         let mut timeline_type =
             vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
         // SAFETY: device valide.
-        let timeline =
-            unsafe { device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut timeline_type), None) }?;
+        let timeline = unsafe {
+            device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut timeline_type), None)
+        }?;
         let surface_loader = ash::khr::surface::Instance::new(&entry, &instance);
         let swapchain_loader = ash::khr::swapchain::Device::new(&instance, &device);
         Ok(Self(Arc::new(Shared {
@@ -1022,7 +1017,9 @@ impl VulkanGpu {
             let memory = shared
                 .device
                 .allocate_memory(
-                    &vk::MemoryAllocateInfo::default().allocation_size(requirements.size).memory_type_index(memory_type),
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(requirements.size)
+                        .memory_type_index(memory_type),
                     None,
                 )
                 .unwrap_or_else(|error| panic!("mémoire du buffer « {label} » : {error}"));
@@ -1109,7 +1106,14 @@ impl Gpu for VulkanGpu {
         recorder.retained.push(buffer.0.clone());
     }
 
-    fn create_texture(&self, label: &str, width: u32, height: u32, format: vk::Format, usage: TextureUsage) -> VkTexture {
+    fn create_texture(
+        &self,
+        label: &str,
+        width: u32,
+        height: u32,
+        format: vk::Format,
+        usage: TextureUsage,
+    ) -> VkTexture {
         let shared = &self.0;
         let mut flags = vk::ImageUsageFlags::empty();
         for (flag, vk_flag) in [
@@ -1150,7 +1154,9 @@ impl Gpu for VulkanGpu {
             let memory = shared
                 .device
                 .allocate_memory(
-                    &vk::MemoryAllocateInfo::default().allocation_size(requirements.size).memory_type_index(memory_type),
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(requirements.size)
+                        .memory_type_index(memory_type),
                     None,
                 )
                 .unwrap_or_else(|error| panic!("mémoire de la texture « {label} » : {error}"));
@@ -1265,7 +1271,12 @@ impl Gpu for VulkanGpu {
         VkBindGroupLayout(Arc::new(LayoutInner { shared: shared.clone(), raw, entries: entries.to_vec() }))
     }
 
-    fn create_bind_group(&self, label: &str, layout: &VkBindGroupLayout, entries: &[BindEntry<'_, Self>]) -> VkBindGroup {
+    fn create_bind_group(
+        &self,
+        label: &str,
+        layout: &VkBindGroupLayout,
+        entries: &[BindEntry<'_, Self>],
+    ) -> VkBindGroup {
         let shared = &self.0;
         let (pool, raw) = {
             let mut state = shared.state.lock();
@@ -1492,10 +1503,11 @@ impl Gpu for VulkanGpu {
         recorder.use_image(&device, destination, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
         global_barrier(&device, recorder.command_buffer);
         let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
-        let region = vk::ImageCopy::default()
-            .src_subresource(layers)
-            .dst_subresource(layers)
-            .extent(vk::Extent3D { width, height, depth: 1 });
+        let region = vk::ImageCopy::default().src_subresource(layers).dst_subresource(layers).extent(vk::Extent3D {
+            width,
+            height,
+            depth: 1,
+        });
         // SAFETY: command buffer en enregistrement ; images retenues, dans les bons layouts.
         unsafe {
             device.cmd_copy_image(
@@ -1527,15 +1539,20 @@ impl Gpu for VulkanGpu {
         };
         // SAFETY: handles valides.
         let supported = unsafe {
-            shared.surface_loader.get_physical_device_surface_support(shared.physical_device, shared.queue_family, surface)
+            shared.surface_loader.get_physical_device_surface_support(
+                shared.physical_device,
+                shared.queue_family,
+                surface,
+            )
         }
         .map_err(|error| destroy_surface(error.into()))?;
         if !supported {
             return Err(destroy_surface(anyhow!("la queue Vulkan ne peut pas présenter sur cette fenêtre")));
         }
         // SAFETY: handles valides.
-        let formats = unsafe { shared.surface_loader.get_physical_device_surface_formats(shared.physical_device, surface) }
-            .map_err(|error| destroy_surface(error.into()))?;
+        let formats =
+            unsafe { shared.surface_loader.get_physical_device_surface_formats(shared.physical_device, surface) }
+                .map_err(|error| destroy_surface(error.into()))?;
         // SAFETY: handles valides.
         let capabilities =
             unsafe { shared.surface_loader.get_physical_device_surface_capabilities(shared.physical_device, surface) }
@@ -1767,6 +1784,11 @@ impl Gpu for VulkanGpu {
         }
     }
 
+    fn wait(&self) {
+        let serial = self.0.state.lock().submitted;
+        self.0.wait_serial(serial);
+    }
+
     fn init_external_textures(&self, textures: [&VkTexture; 3]) {
         let mut recorder = {
             let mut state = self.0.state.lock();
@@ -1848,9 +1870,11 @@ impl Gpu for VulkanGpu {
         recorder.use_image(&shared.device, texture, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
         global_barrier(&shared.device, recorder.command_buffer);
         let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
-        let region = vk::BufferImageCopy::default()
-            .image_subresource(layers)
-            .image_extent(vk::Extent3D { width: inner.width, height: inner.height, depth: 1 });
+        let region = vk::BufferImageCopy::default().image_subresource(layers).image_extent(vk::Extent3D {
+            width: inner.width,
+            height: inner.height,
+            depth: 1,
+        });
         // SAFETY: command buffer en enregistrement, image dans le bon layout, tampon de la bonne taille.
         unsafe {
             shared.device.cmd_copy_image_to_buffer(

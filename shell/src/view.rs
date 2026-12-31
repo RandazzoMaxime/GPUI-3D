@@ -169,9 +169,7 @@ impl Render for Shell {
             .child(self.header())
             .children(self.tabs(cx))
             .child(div().flex_1().min_h_0().child(self.viewport()))
-            .child(
-                div().px_4().py_2().text_xs().text_color(rgb(0x9a9aa5)).child(HINT),
-            )
+            .child(div().px_4().py_2().text_xs().text_color(rgb(0x9a9aa5)).child(HINT))
     }
 }
 

@@ -19,7 +19,9 @@ pub fn run() {
 // SAFETY: the one symbol of this name in the library; android-activity looks it up.
 #[unsafe(no_mangle)]
 fn android_main(app: gpui::AndroidApp) {
-    android_logger::init_once(android_logger::Config::default().with_max_level(log::LevelFilter::Info).with_tag("gpui3d"));
+    android_logger::init_once(
+        android_logger::Config::default().with_max_level(log::LevelFilter::Info).with_tag("gpui3d"),
+    );
     gpui::set_android_app(app);
     run();
 }

@@ -230,7 +230,10 @@ impl Gpu {
                     view,
                     depth_slice: None,
                     resolve_target: resolve,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
                 })
             })
             .collect();
@@ -292,7 +295,11 @@ pub fn with_prelude(source: &str) -> String {
 // --- Bind groups: binding i is entry i, visible from every stage -----------------------------
 
 pub fn uniform() -> wgpu::BindingType {
-    wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }
+    wgpu::BindingType::Buffer {
+        ty: wgpu::BufferBindingType::Uniform,
+        has_dynamic_offset: false,
+        min_binding_size: None,
+    }
 }
 
 pub fn storage(read_only: bool) -> wgpu::BindingType {

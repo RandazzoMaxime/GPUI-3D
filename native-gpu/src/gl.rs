@@ -31,8 +31,7 @@ use windows::Win32::Graphics::OpenGL::{
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryA};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_OWNDC, CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, WINDOW_EX_STYLE, WNDCLASSW,
-    WS_POPUP,
+    CS_OWNDC, CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, WINDOW_EX_STYLE, WNDCLASSW, WS_POPUP,
 };
 use windows::core::{PCSTR, s, w};
 
@@ -726,8 +725,9 @@ impl Gpu for GlGpu {
         // SAFETY: contexte courant (section).
         let name = unsafe {
             let gl = &section.shared.gl;
-            let name =
-                gl.create_named_texture(glow::TEXTURE_2D).unwrap_or_else(|error| panic!("texture OpenGL « {label} » : {error}"));
+            let name = gl
+                .create_named_texture(glow::TEXTURE_2D)
+                .unwrap_or_else(|error| panic!("texture OpenGL « {label} » : {error}"));
             gl.texture_storage_2d(name, 1, format, width as i32, height as i32);
             name
         };
@@ -745,7 +745,14 @@ impl Gpu for GlGpu {
         GlTextureView(texture.clone())
     }
 
-    fn write_texture(&self, texture: &GlTexture, origin: (u32, u32), size: (u32, u32), _bytes_per_pixel: u32, data: &[u8]) {
+    fn write_texture(
+        &self,
+        texture: &GlTexture,
+        origin: (u32, u32),
+        size: (u32, u32),
+        _bytes_per_pixel: u32,
+        data: &[u8],
+    ) {
         if data.is_empty() {
             return;
         }
@@ -765,28 +772,38 @@ impl Gpu for GlGpu {
         GlBindGroupLayout(Arc::new(entries.to_vec()))
     }
 
-    fn create_bind_group(&self, _label: &str, layout: &GlBindGroupLayout, entries: &[BindEntry<'_, Self>]) -> GlBindGroup {
-        let resource_of = |binding: u32| entries.iter().find(|entry| entry.binding == binding).map(|entry| &entry.resource);
+    fn create_bind_group(
+        &self,
+        _label: &str,
+        layout: &GlBindGroupLayout,
+        entries: &[BindEntry<'_, Self>],
+    ) -> GlBindGroup {
+        let resource_of =
+            |binding: u32| entries.iter().find(|entry| entry.binding == binding).map(|entry| &entry.resource);
         let entries = layout
             .0
             .iter()
             .filter_map(|entry| {
                 let resource = match (entry.kind, resource_of(entry.binding)) {
-                    (BindingKind::Uniform { dynamic_offset, .. }, Some(BindResource::Buffer { buffer, offset, size })) => {
-                        GroupResource::Uniform {
-                            buffer: (*buffer).clone(),
-                            offset: *offset,
-                            size: *size,
-                            dynamic: dynamic_offset,
-                        }
-                    }
+                    (
+                        BindingKind::Uniform { dynamic_offset, .. },
+                        Some(BindResource::Buffer { buffer, offset, size }),
+                    ) => GroupResource::Uniform {
+                        buffer: (*buffer).clone(),
+                        offset: *offset,
+                        size: *size,
+                        dynamic: dynamic_offset,
+                    },
                     (BindingKind::Storage, Some(BindResource::Buffer { buffer, offset, size })) => {
                         GroupResource::Storage { buffer: (*buffer).clone(), offset: *offset, size: *size }
                     }
                     (BindingKind::Texture, Some(BindResource::Texture(view))) => GroupResource::Texture(view.0.clone()),
                     // Lié avec sa texture (sampler combiné GLSL).
                     (BindingKind::Sampler, _) => return None,
-                    (kind, _) => panic!("groupe OpenGL : ressource absente ou incompatible pour {kind:?} @binding({})", entry.binding),
+                    (kind, _) => panic!(
+                        "groupe OpenGL : ressource absente ou incompatible pour {kind:?} @binding({})",
+                        entry.binding
+                    ),
                 };
                 Some(GroupEntry { binding: entry.binding, resource })
             })
@@ -797,11 +814,13 @@ impl Gpu for GlGpu {
     fn create_pipeline(&self, desc: &PipelineDesc<'_, Self>) -> GlPipeline {
         let section = self.0.section(self.0.window_dc);
         let vertex = self.compile(&section, glow::VERTEX_SHADER, &desc.shader.glsl(desc.vertex_entry), desc.label);
-        let fragment = self.compile(&section, glow::FRAGMENT_SHADER, &desc.shader.glsl(desc.fragment_entry), desc.label);
+        let fragment =
+            self.compile(&section, glow::FRAGMENT_SHADER, &desc.shader.glsl(desc.fragment_entry), desc.label);
         let gl = &section.shared.gl;
         // SAFETY: contexte courant (section).
         let (program, first_instance) = unsafe {
-            let program = gl.create_program().unwrap_or_else(|error| panic!("programme OpenGL « {} » : {error}", desc.label));
+            let program =
+                gl.create_program().unwrap_or_else(|error| panic!("programme OpenGL « {} » : {error}", desc.label));
             gl.attach_shader(program, vertex);
             gl.attach_shader(program, fragment);
             gl.link_program(program);
@@ -876,8 +895,19 @@ impl Gpu for GlGpu {
         });
     }
 
-    fn copy_texture_to_texture(encoder: &mut GlEncoder, source: &GlTexture, destination: &GlTexture, width: u32, height: u32) {
-        encoder.commands.push(Command::CopyTexture { source: source.clone(), destination: destination.clone(), width, height });
+    fn copy_texture_to_texture(
+        encoder: &mut GlEncoder,
+        source: &GlTexture,
+        destination: &GlTexture,
+        width: u32,
+        height: u32,
+    ) {
+        encoder.commands.push(Command::CopyTexture {
+            source: source.clone(),
+            destination: destination.clone(),
+            width,
+            height,
+        });
     }
 
     fn create_swapchain(
@@ -895,7 +925,12 @@ impl Gpu for GlGpu {
         let dc = unsafe {
             let dc = GetDC(Some(window));
             let mut descriptor = PIXELFORMATDESCRIPTOR::default();
-            DescribePixelFormat(dc, self.0.pixel_format, size_of::<PIXELFORMATDESCRIPTOR>() as u32, Some(&mut descriptor));
+            DescribePixelFormat(
+                dc,
+                self.0.pixel_format,
+                size_of::<PIXELFORMATDESCRIPTOR>() as u32,
+                Some(&mut descriptor),
+            );
             SetPixelFormat(dc, self.0.pixel_format, &descriptor).context("format de pixel OpenGL de la fenêtre")?;
             dc
         };
@@ -935,7 +970,11 @@ impl Gpu for GlGpu {
 
     fn copy_texture_to_frame(encoder: &mut GlEncoder, source: &GlTexture, frame: &GlFrame) {
         encoder.frame_dc = Some(frame.dc);
-        encoder.commands.push(Command::Present { source: source.clone(), width: source.0.width, height: source.0.height });
+        encoder.commands.push(Command::Present {
+            source: source.clone(),
+            width: source.0.width,
+            height: source.0.height,
+        });
     }
 
     fn submit(&self, encoder: GlEncoder) {
@@ -957,6 +996,12 @@ impl Gpu for GlGpu {
             // rendu au moteur 3D n'est plus lu. Fences par tampon si le coût se mesure.
             section.shared.gl.finish();
         }
+    }
+
+    fn wait(&self) {
+        let section = self.0.section(self.0.window_dc);
+        // SAFETY: contexte courant (section).
+        unsafe { section.shared.gl.finish() };
     }
 
     fn init_external_textures(&self, textures: [&GlTexture; 3]) {
@@ -985,5 +1030,26 @@ impl Gpu for GlGpu {
 
     fn native_texture(texture: &GlTexture, _view: &GlTextureView) -> Option<NativeTexture> {
         Some(NativeTexture::OpenGl(texture.0.name.0.get()))
+    }
+
+    fn read_texture(&self, texture: &GlTexture) -> Option<Vec<u8>> {
+        let (channels, kind, pixel) = match texture.0.format {
+            glow::R8 => (glow::RED, glow::UNSIGNED_BYTE, 1),
+            glow::RGBA16F => (glow::RGBA, glow::HALF_FLOAT, 8),
+            _ => (glow::RGBA, glow::UNSIGNED_BYTE, 4),
+        };
+        let mut pixels = vec![0; texture.0.width as usize * texture.0.height as usize * pixel];
+        let section = self.0.section(self.0.window_dc);
+        self.0.run_uploads(&section);
+        // SAFETY: contexte courant (section) ; `pixels` a la taille exacte de la texture.
+        unsafe {
+            let gl = &section.shared.gl;
+            gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
+            gl.bind_texture(glow::TEXTURE_2D, Some(texture.0.name));
+            gl.get_tex_image(glow::TEXTURE_2D, 0, channels, kind, glow::PixelPackData::Slice(Some(&mut pixels)));
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.pixel_store_i32(glow::PACK_ALIGNMENT, 4);
+        }
+        Some(pixels)
     }
 }

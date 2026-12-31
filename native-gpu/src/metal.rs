@@ -376,7 +376,14 @@ impl Gpu for MetalGpu {
         self.0.pending.lock().push(Upload::Buffer { buffer: buffer.clone(), offset, data: data.to_vec() });
     }
 
-    fn create_texture(&self, label: &str, width: u32, height: u32, format: MTLPixelFormat, usage: TextureUsage) -> MtlTexture {
+    fn create_texture(
+        &self,
+        label: &str,
+        width: u32,
+        height: u32,
+        format: MTLPixelFormat,
+        usage: TextureUsage,
+    ) -> MtlTexture {
         let (width, height) = (width.max(1), height.max(1));
         // SAFETY: descripteur 2D sans mip, format valide.
         let descriptor = unsafe {
@@ -393,7 +400,8 @@ impl Gpu for MetalGpu {
         }
         descriptor.setUsage(texture_usage);
         descriptor.setStorageMode(MTLStorageMode::Private);
-        let raw = self.0.device.newTextureWithDescriptor(&descriptor).unwrap_or_else(|| panic!("texture Metal « {label} »"));
+        let raw =
+            self.0.device.newTextureWithDescriptor(&descriptor).unwrap_or_else(|| panic!("texture Metal « {label} »"));
         MtlTexture(Arc::new(TextureInner { raw, width, height }))
     }
 
@@ -401,7 +409,14 @@ impl Gpu for MetalGpu {
         MtlTextureView(texture.clone())
     }
 
-    fn write_texture(&self, texture: &MtlTexture, origin: (u32, u32), size: (u32, u32), bytes_per_pixel: u32, data: &[u8]) {
+    fn write_texture(
+        &self,
+        texture: &MtlTexture,
+        origin: (u32, u32),
+        size: (u32, u32),
+        bytes_per_pixel: u32,
+        data: &[u8],
+    ) {
         if data.is_empty() {
             return;
         }
@@ -422,22 +437,32 @@ impl Gpu for MetalGpu {
         MtlBindGroupLayout(Arc::new(entries.to_vec()))
     }
 
-    fn create_bind_group(&self, _label: &str, layout: &MtlBindGroupLayout, entries: &[BindEntry<'_, Self>]) -> MtlBindGroup {
-        let resource_of = |binding: u32| entries.iter().find(|entry| entry.binding == binding).map(|entry| &entry.resource);
+    fn create_bind_group(
+        &self,
+        _label: &str,
+        layout: &MtlBindGroupLayout,
+        entries: &[BindEntry<'_, Self>],
+    ) -> MtlBindGroup {
+        let resource_of =
+            |binding: u32| entries.iter().find(|entry| entry.binding == binding).map(|entry| &entry.resource);
         let entries = layout
             .0
             .iter()
             .map(|entry| {
                 let resource = match (entry.kind, resource_of(entry.binding)) {
-                    (BindingKind::Uniform { dynamic_offset, .. }, Some(BindResource::Buffer { buffer, offset, .. })) => {
-                        GroupResource::Buffer { buffer: (*buffer).clone(), offset: *offset, dynamic: dynamic_offset }
-                    }
+                    (
+                        BindingKind::Uniform { dynamic_offset, .. },
+                        Some(BindResource::Buffer { buffer, offset, .. }),
+                    ) => GroupResource::Buffer { buffer: (*buffer).clone(), offset: *offset, dynamic: dynamic_offset },
                     (BindingKind::Storage, Some(BindResource::Buffer { buffer, offset, .. })) => {
                         GroupResource::Buffer { buffer: (*buffer).clone(), offset: *offset, dynamic: false }
                     }
                     (BindingKind::Texture, Some(BindResource::Texture(view))) => GroupResource::Texture(view.0.clone()),
                     (BindingKind::Sampler, _) => GroupResource::Sampler,
-                    (kind, _) => panic!("groupe Metal : ressource absente ou incompatible pour {kind:?} @binding({})", entry.binding),
+                    (kind, _) => panic!(
+                        "groupe Metal : ressource absente ou incompatible pour {kind:?} @binding({})",
+                        entry.binding
+                    ),
                 };
                 GroupEntry { binding: entry.binding, resource }
             })
@@ -452,7 +477,9 @@ impl Gpu for MetalGpu {
             .newLibraryWithSource_options_error(&NSString::from_str(&source), None)
             .unwrap_or_else(|error| panic!("MSL « {} » : {}", desc.shader.label, error.localizedDescription()));
         let function = |name: &str| {
-            library.newFunctionWithName(&NSString::from_str(name)).unwrap_or_else(|| panic!("fonction MSL {label}::{name}"))
+            library
+                .newFunctionWithName(&NSString::from_str(name))
+                .unwrap_or_else(|| panic!("fonction MSL {label}::{name}"))
         };
         let descriptor = MTLRenderPipelineDescriptor::new();
         descriptor.setVertexFunction(Some(&function(&vertex)));
@@ -544,7 +571,12 @@ impl Gpu for MetalGpu {
         let y = y.min(pass.target.1);
         let width = width.min(pass.target.0 - x);
         let height = height.min(pass.target.1 - y);
-        pass.encoder.setScissorRect(MTLScissorRect { x: x as usize, y: y as usize, width: width as usize, height: height as usize });
+        pass.encoder.setScissorRect(MTLScissorRect {
+            x: x as usize,
+            y: y as usize,
+            width: width as usize,
+            height: height as usize,
+        });
     }
 
     fn draw(pass: &mut MtlPass<'_>, vertices: Range<u32>, instances: Range<u32>) {
@@ -582,7 +614,13 @@ impl Gpu for MetalGpu {
         blit.endEncoding();
     }
 
-    fn copy_texture_to_texture(encoder: &mut MtlEncoder, source: &MtlTexture, destination: &MtlTexture, width: u32, height: u32) {
+    fn copy_texture_to_texture(
+        encoder: &mut MtlEncoder,
+        source: &MtlTexture,
+        destination: &MtlTexture,
+        width: u32,
+        height: u32,
+    ) {
         copy_texture(&encoder.command_buffer, &source.0.raw, &destination.0.raw, width, height);
     }
 
@@ -670,6 +708,13 @@ impl Gpu for MetalGpu {
         command_buffer.commit();
     }
 
+    fn wait(&self) {
+        let command_buffer = self.0.command_buffer();
+        command_buffer.commit();
+        // Exécuté après tous ceux de la queue.
+        command_buffer.waitUntilCompleted();
+    }
+
     fn init_external_textures(&self, textures: [&MtlTexture; 3]) {
         self.0.flush_uploads();
         let command_buffer = self.0.command_buffer();
@@ -731,7 +776,8 @@ impl Gpu for MetalGpu {
         command_buffer.commit();
         command_buffer.waitUntilCompleted();
         // SAFETY: tampon partagé, copie terminée (attente ci-dessus).
-        let pixels = unsafe { std::slice::from_raw_parts(buffer.contents().cast::<u8>().as_ptr(), row * height) }.to_vec();
+        let pixels =
+            unsafe { std::slice::from_raw_parts(buffer.contents().cast::<u8>().as_ptr(), row * height) }.to_vec();
         Some(pixels)
     }
 }
