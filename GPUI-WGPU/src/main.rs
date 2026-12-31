@@ -104,6 +104,7 @@ impl Renderer for WgpuCube {
                 format: wgpu::TextureFormat::Depth32Float,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TRANSIENT_ATTACHMENT,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             self.depth = Some((depth.create_view(&Default::default()), (w, h)));
         }

@@ -839,6 +839,12 @@ impl Surface<'_> {
         slot.as_mut().map(f)
     }
 
+    /// The layer behind a Metal surface, once it has a swapchain.
+    #[cfg(target_os = "macos")]
+    pub fn metal_layer(&self) -> Option<objc2::rc::Retained<objc2_quartz_core::CAMetalLayer>> {
+        self.swapchain.lock().as_ref().and_then(|swapchain| Native::metal_layer(&swapchain.raw))
+    }
+
     /// Empty when the window cannot be presented to.
     pub fn get_capabilities(&self, _adapter: &Adapter) -> SurfaceCapabilities {
         self.with_swapchain((1, 1), |swapchain| SurfaceCapabilities {

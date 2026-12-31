@@ -13,6 +13,7 @@ pub(crate) struct Shared {
     pub(crate) camera: Arc<Mutex<OrbitCamera>>,
     pub(crate) params: Arc<Mutex<Vec<f32>>>,
     pub(crate) frames: Arc<AtomicU64>,
+    pub(crate) message: Arc<Mutex<Option<String>>>,
 }
 
 /// Runs until the window drops its side of `shared`.
@@ -37,6 +38,7 @@ pub(crate) fn spawn<R: Renderer>(surface: Surface, shared: Shared, hz: f64) {
                 shared.frames.fetch_add(1, Ordering::Relaxed);
             }
             drop(guard);
+            *shared.message.lock().unwrap() = renderer.message();
             // Recomposes the window from its cached UI. `present_synced` would redraw it all.
             surface.request_frame();
             // Absolute deadlines: sleeping "what is left" each frame drifts and drops frames.

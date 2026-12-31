@@ -497,6 +497,9 @@ pub(crate) struct GlFrame {
     interval: i32,
 }
 
+// SAFETY: un HDC de fenêtre CS_OWNDC s'utilise depuis n'importe quel fil, un à la fois (section).
+unsafe impl Send for GlFrame {}
+
 // --- Création du device ---------------------------------------------------------------
 
 unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {

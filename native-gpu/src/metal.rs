@@ -220,6 +220,9 @@ pub(crate) struct MtlFrame {
     drawable: Retained<ProtocolObject<dyn CAMetalDrawable>>,
 }
 
+// SAFETY: un drawable se présente depuis n'importe quel fil ; il n'a qu'un propriétaire.
+unsafe impl Send for MtlFrame {}
+
 impl MetalGpu {
     /// Device Metal par défaut du système. Échec explicite sans GPU Metal.
     pub(crate) fn new() -> Result<Self> {
@@ -686,6 +689,10 @@ impl Gpu for MetalGpu {
 
     fn queue_lock(&self) -> parking_lot::MutexGuard<'_, ()> {
         self.0.queue_lock.lock()
+    }
+
+    fn metal_layer(swapchain: &MtlSwapchain) -> Option<Retained<CAMetalLayer>> {
+        Some(swapchain.layer.clone())
     }
 
     fn native_device(&self) -> Option<NativeDevice> {

@@ -1,0 +1,13 @@
+[package]
+name = "demo-volume"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+gpui3d-shell = { workspace = true, features = ["wgpu"] }
+
+[features]
+# Show a folder of grey slices (CT, MRI, microscopy) instead of the generated volume.
+image = ["gpui3d-shell/image"]
