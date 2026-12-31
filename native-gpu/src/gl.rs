@@ -731,14 +731,15 @@ impl Gpu for GlGpu {
             gl.texture_storage_2d(name, 1, format, width as i32, height as i32);
             name
         };
-        GlTexture(Arc::new(TextureInner {
-            shared: self.0.clone(),
-            name,
-            format,
-            width,
-            height,
-            framebuffer: OnceLock::new(),
-        }))
+        let texture =
+            TextureInner { shared: self.0.clone(), name, format, width, height, framebuffer: OnceLock::new() };
+        let framebuffer = self.0.framebuffer(&texture);
+        // SAFETY: contexte courant (section) ; tous les formats du HAL sont des cibles valides.
+        unsafe {
+            section.shared.gl.disable(glow::SCISSOR_TEST);
+            section.shared.gl.clear_named_framebuffer_f32_slice(Some(framebuffer), glow::COLOR, 0, &[0.0; 4]);
+        }
+        GlTexture(Arc::new(texture))
     }
 
     fn create_view(texture: &GlTexture) -> GlTextureView {

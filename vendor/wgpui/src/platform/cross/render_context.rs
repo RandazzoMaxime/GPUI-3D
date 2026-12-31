@@ -256,6 +256,10 @@ impl WgpuContext {
             wgpu::InstanceFlags::empty()
         }
         .with_env();
+        // GPUI-3D: wgpu probes indirect command buffers when it opens a Metal device, and
+        // the iOS simulator aborts the process on that call. This flag skips the probe.
+        #[cfg(target_abi = "sim")]
+        let flags = flags | wgpu::InstanceFlags::STRICT_WEBGPU_COMPLIANCE;
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: options.backends,
             flags,

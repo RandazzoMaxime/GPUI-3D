@@ -71,3 +71,46 @@ fn half_transparent_over_the_background_blends() {
     let [r, g, b, a] = draw(&quads, quads.encode(once(0..1)))(50, 50);
     assert!(r.abs_diff(128) <= 1 && g == 0 && b.abs_diff(128) <= 1 && a == 255, "{:?}", [r, g, b, a]);
 }
+
+#[test]
+fn a_new_texture_is_empty() {
+    let Some((device, queue)) = scene::device() else { return };
+    let side = 512;
+    let desc = |usage| wgpu::TextureDescriptor {
+        label: Some("reused memory"),
+        size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    };
+    let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC;
+    let layout = |offset| wgpu::TexelCopyBufferLayout { offset, bytes_per_row: Some(side * 4), rows_per_image: None };
+    // Fill and drop a few, so the driver has dirty memory to give back.
+    for _ in 0..4 {
+        let dirty = device.create_texture(&desc(usage));
+        queue.write_texture(dirty.as_image_copy(), &vec![0xAB; (side * side * 4) as usize], layout(0), dirty.size());
+        queue.submit([device.create_command_encoder(&Default::default()).finish()]);
+        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+    }
+    let fresh = device.create_texture(&desc(usage));
+    // An upload to one corner must not be wiped by the clear.
+    let corner = wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 };
+    queue.write_texture(fresh.as_image_copy(), &[1, 2, 3, 4], layout(0), corner);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: u64::from(side * side * 4),
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let destination = wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: layout(0) };
+    encoder.copy_texture_to_buffer(fresh.as_image_copy(), destination, fresh.size());
+    queue.submit([encoder.finish()]);
+    let pixels = buffer.slice(..).get_mapped_range().unwrap();
+    assert_eq!(pixels[..4], [1, 2, 3, 4], "the upload comes after the clear");
+    assert!(pixels[4..].iter().all(|byte| *byte == 0), "left-over memory shows at the edges of images");
+}

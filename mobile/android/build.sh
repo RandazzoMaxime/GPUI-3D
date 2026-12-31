@@ -49,7 +49,8 @@ cargo rustc -p "$crate" --lib --crate-type cdylib --release --target "$target" -
 
 out=${CARGO_TARGET_DIR:-target}/android
 rm -rf "$out/stage" && mkdir -p "$out/stage/lib/$abi"
-"$compilers/llvm-strip" -o "$out/stage/lib/$abi/libapp.so" \
+# KEEP_SYMBOLS=1: names in the stack of a crash.
+"$compilers/llvm-strip" ${KEEP_SYMBOLS:+--strip-debug} -o "$out/stage/lib/$abi/libapp.so" \
     "${CARGO_TARGET_DIR:-target}/$target/release/lib${crate//-/_}.so"
 
 apk=$out/$crate-$abi.apk

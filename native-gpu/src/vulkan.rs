@@ -1161,7 +1161,7 @@ impl Gpu for VulkanGpu {
                 )
                 .unwrap_or_else(|error| panic!("mémoire de la texture « {label} » : {error}"));
             shared.device.bind_image_memory(raw, memory, 0).expect("bind image");
-            VkTexture(Arc::new(TextureInner {
+            let texture = VkTexture(Arc::new(TextureInner {
                 shared: shared.clone(),
                 id: shared.next_image_id.fetch_add(1, Ordering::Relaxed),
                 raw,
@@ -1169,7 +1169,21 @@ impl Gpu for VulkanGpu {
                 format,
                 width,
                 height,
-            }))
+            }));
+            let mut state = shared.state.lock();
+            let recorder = shared.uploads(&mut state);
+            recorder.use_image(&shared.device, &texture, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+            shared.device.cmd_clear_color_image(
+                recorder.command_buffer,
+                raw,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &vk::ClearColorValue::default(),
+                &[color_range()],
+            );
+            // Une écriture suivante dans le même layout ne poserait pas de barrière.
+            global_barrier(&shared.device, recorder.command_buffer);
+            drop(state);
+            texture
         }
     }
 
