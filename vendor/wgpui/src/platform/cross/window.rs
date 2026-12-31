@@ -287,7 +287,7 @@ impl CrossWindow {
     }
 
     fn has_area(&self) -> bool {
-        let size = self.window().inner_size();
+        let size = drawable_size(self.window());
         size.width > 0 && size.height > 0
     }
 
@@ -366,7 +366,7 @@ impl CrossWindow {
     /// new one and draw everything again.
     pub(crate) fn rebuild_renderer(&self) {
         let context = self.0.wgpu_context.borrow().clone();
-        let size = self.window().inner_size();
+        let size = drawable_size(self.window());
         if size.width > 0 && size.height > 0 {
             match self.make_renderer(context, size.width, size.height) {
                 Ok(renderer) => self.set_renderer(renderer),
@@ -472,7 +472,7 @@ impl CrossWindow {
     }
 
     pub(crate) fn initialize(&self, winit_window: winit::window::Window) -> anyhow::Result<()> {
-        let initial_size = winit_window.inner_size();
+        let initial_size = drawable_size(&winit_window);
 
         #[cfg(target_os = "windows")]
         {
@@ -567,7 +567,7 @@ impl CrossWindow {
         *self.0.wgpu_context.borrow_mut() = context.clone();
         self.0.sprite_atlas.reset(context.clone());
 
-        let size = self.window().inner_size();
+        let size = drawable_size(self.window());
         if size.width > 0 && size.height > 0 {
             match self.make_renderer(context, size.width, size.height) {
                 Ok(renderer) => self.set_renderer(renderer),
@@ -624,10 +624,16 @@ impl CrossWindow {
     }
 }
 
+/// GPUI-3D: the area to draw. On iOS winit's inner size leaves out what the notch and the
+/// home indicator cover, but the window and its `Resized` events span the whole screen.
+pub(crate) fn drawable_size(window: &winit::window::Window) -> winit::dpi::PhysicalSize<u32> {
+    if cfg!(target_os = "ios") { window.outer_size() } else { window.inner_size() }
+}
+
 impl PlatformWindow for CrossWindow {
     fn bounds(&self) -> Bounds<Pixels> {
         let scale_factor = self.window().scale_factor() as f32;
-        let physical_size = self.window().inner_size();
+        let physical_size = drawable_size(self.window());
         let origin = self
             .window()
             .outer_position()
@@ -666,7 +672,7 @@ impl PlatformWindow for CrossWindow {
 
     fn content_size(&self) -> crate::Size<crate::Pixels> {
         let scale_factor = self.window().scale_factor() as f32;
-        let physical_size = self.window().inner_size();
+        let physical_size = drawable_size(self.window());
 
         crate::Size {
             width: Pixels(physical_size.width as f32 / scale_factor),
