@@ -163,6 +163,10 @@ opener = { version = "0.8.4", features = ["reveal"] }
 rfd = "0.18.0"
 
 # GPUI-3D
+[target.'cfg(target_os = "ios")'.dependencies]
+objc2 = "0.6"
+
+# GPUI-3D
 [target.'cfg(target_os = "android")'.dependencies]
 winit = { version = "0.30.12", features = ["android-native-activity"] }
 

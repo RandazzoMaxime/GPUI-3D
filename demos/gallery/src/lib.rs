@@ -22,6 +22,8 @@ fn android_main(app: gpui::AndroidApp) {
     android_logger::init_once(
         android_logger::Config::default().with_max_level(log::LevelFilter::Info).with_tag("gpui3d"),
     );
+    // A panic prints to stderr, which Android throws away.
+    std::panic::set_hook(Box::new(|panic| log::error!("{panic}")));
     environment_from_property();
     gpui::set_android_app(app);
     run();

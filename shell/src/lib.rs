@@ -79,7 +79,11 @@ pub fn run<R: Renderer>(title: &'static str, ui: Ui) {
 
 /// Like [`run`], with a tab per engine. One engine runs at a time.
 pub fn run_gallery(title: &'static str, engines: Vec<Engine>, ui: Ui) {
-    Application::with_wgpu_options(ui.options()).run(move |cx: &mut App| {
+    let application = Application::with_wgpu_options(ui.options());
+    if let Some(reason) = application.gpu_error() {
+        panic!("no GPU to draw with: {reason}");
+    }
+    application.run(move |cx: &mut App| {
         log::info!("application started");
         // Bundled, so text looks the same everywhere.
         let fonts = vec![

@@ -4,7 +4,7 @@
 
 | You see | Do |
 |---|---|
-| `no graphics device to draw a window with` | Run with `RUST_LOG=warn`: the line above says which GPU was found and what it lacks. In a virtual machine or a container, install a software driver (`mesa-vulkan-drivers`). |
+| `no GPU to draw with: ...` | The rest of the line says which GPU was found and what it lacks. In a virtual machine or a container, install a software driver (`mesa-vulkan-drivers`). |
 | The same, but the GPU works elsewhere | Look at `VK_ICD_FILENAMES` and `VK_DRIVER_FILES`: a stale path there hides every Vulkan driver. Unset them. |
 | `build this variant alone` | Two variants were built together, and Cargo merged their features. Use `cargo run -p gpui-vulkan`, not `--workspace`. |
 | `no GPU for this API` with Direct3D 12 | A machine with no GPU: `GPUI_D3D12_WARP=1` accepts Windows' software renderer. |

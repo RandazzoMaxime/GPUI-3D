@@ -53,6 +53,35 @@ pub(crate) fn covered_edges(window: &winit::window::Window) -> [f32; 4] {
     [top, right, bottom, left].map(|edge| edge.max(0) as f32)
 }
 
+/// wgpu tries an indirect command buffer when it opens a Metal device, ready for a failure.
+/// The simulator aborts the process on that call instead of failing it, so there it is made
+/// to return nothing. Devices are not concerned.
+#[cfg(all(target_os = "ios", target_abi = "sim"))]
+pub(crate) fn let_the_simulator_open_a_device() {
+    use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
+    use std::ffi::c_void;
+
+    #[link(name = "Metal", kind = "framework")]
+    unsafe extern "C" {
+        fn MTLCreateSystemDefaultDevice() -> *mut AnyObject;
+    }
+    unsafe extern "C-unwind" fn nothing(_: *mut AnyObject, _: Sel, _: *mut c_void, _: usize, _: usize) -> *mut AnyObject {
+        std::ptr::null_mut()
+    }
+    type NewIcb = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut c_void, usize, usize) -> *mut AnyObject;
+
+    // SAFETY: the replacement has the signature of the method, whose result may be nil. The
+    // device only loads the class and lives as long as the process.
+    unsafe {
+        MTLCreateSystemDefaultDevice();
+        let method = AnyClass::get(c"MTLSimDevice")
+            .and_then(|class| class.instance_method(objc2::sel!(newIndirectCommandBufferWithDescriptor:maxCommandCount:options:)));
+        if let Some(method) = method {
+            method.set_implementation(std::mem::transmute::<NewIcb, Imp>(nothing));
+        }
+    }
+}
+
 /// The part of `font_kit::properties` the text system matches fonts with. The crate itself
 /// needs fontconfig, which phones do not have.
 pub(crate) mod font_kit {
