@@ -35,7 +35,7 @@ Every change is marked `GPUI-3D` in the source.
 | `src/platform/cross/renderer.rs`, `src/frame_dump.rs` | `GPUI_FRAME_DUMP`; the layer of a native Metal surface |
 | `src/platform/cross/renderer.rs`, `shaders/slab_transform.wgsl` | Text uses 4 bind groups, not 5: most phones stop at 4 |
 | `src/platform/cross/{mobile,touch}.rs`, `build.rs` | Phones: touch, safe area, no desktop services |
-| `src/platform/cross/{platform,window}.rs`, `src/platform.rs`, `src/window.rs` | Where those are called |
+| `src/platform/cross/{platform,window}.rs`, `src/platform.rs`, `src/window.rs` | Where those are called; a phone's window is its whole screen |
 
 Removed: upstream's CI and editor settings, its wasm demo, its dylib wrapper. Something that
 belongs to every WGPUI user should go there first, as a pull request.

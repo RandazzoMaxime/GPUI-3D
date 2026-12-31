@@ -2031,7 +2031,7 @@ impl WgpuRenderer {
     pub(crate) fn has_drawable_area(&self) -> bool {
         match &self.window {
             Some(window) => {
-                let size = window.inner_size();
+                let size = super::window::drawable_size(window);
                 size.width > 0 && size.height > 0
             }
             None => true,

@@ -91,6 +91,13 @@ fn picture(out: &Path) -> Result<String> {
             background * 100.0
         ));
     }
+    // The app fills the screen. A little black is a system bar.
+    let black = |row: image::buffer::Pixels<image::Rgb<u8>>| row.filter(|pixel| pixel.0 == [0; 3]).count();
+    // Most of the row, not all: the home indicator lies across it.
+    let empty = frame.rows().rev().take_while(|row| black(row.clone()) * 2 > frame.width() as usize).count();
+    if empty * 12 > frame.height() as usize {
+        return Err(format!("{}: the window stops {empty} pixels above the bottom", out.display()));
+    }
     Ok(format!("{}: {}x{}, {colours} colours", out.display(), frame.width(), frame.height()))
 }
 

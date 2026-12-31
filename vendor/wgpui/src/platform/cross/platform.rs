@@ -676,6 +676,14 @@ impl Platform for CrossPlatform {
                     bounds.size.height.0 as f64,
                 ));
 
+            // GPUI-3D: a phone's window is the screen. Asked for a size, iOS would give it
+            // that size, past the edge or short of it.
+            #[cfg(gpui_mobile)]
+            {
+                attributes.inner_size = None;
+                attributes.position = None;
+            }
+
             if let Some(min_size) = options.window_min_size {
                 attributes = attributes.with_min_inner_size(winit::dpi::LogicalSize::new(
                     min_size.width.0 as f64,
@@ -1960,7 +1968,7 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
             }
 
             winit::event::WindowEvent::RedrawRequested => {
-                let physical_size = window.window().inner_size();
+                let physical_size = super::window::drawable_size(window.window());
                 if physical_size.width == 0 || physical_size.height == 0 {
                     return;
                 }
