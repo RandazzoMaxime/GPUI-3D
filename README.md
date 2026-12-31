@@ -68,4 +68,5 @@ From a fork, by pull request: see [CONTRIBUTING.md](CONTRIBUTING.md). A demo is 
 ## License
 
 [0BSD](LICENSE): reuse it for anything, credit welcome and never required. `vendor/wgpui` is
-Apache-2.0, see [NOTICE](NOTICE).
+Apache-2.0. The demos [credit](demos/README.md#credits) the shader authors they build on. Details in
+[NOTICE](NOTICE).

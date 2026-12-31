@@ -73,7 +73,8 @@ fn blur_radius(z: f32) -> f32 {
     return min(abs(1.0 / param(1u) - 1.0 / z) * param(2u) * 90.0, 22.0);
 }
 
-// Depth of field: gather a disc. A sharp neighbour does not bleed onto a blurred pixel.
+// Depth of field: gather a disc, after Dennis Gustafsson's single-pass bokeh (see NOTICE).
+// A sharp neighbour does not bleed onto a blurred pixel.
 @fragment
 fn dof_fs(in: Fullscreen) -> @location(0) vec4<f32> {
     let z = distance_at(in.uv);

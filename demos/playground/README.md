@@ -18,3 +18,8 @@ Your file needs one function, `main_fs`. Everything in [`prelude.wgsl`](../../sh
 Sliders are read when the program starts; the rest of the file is live.
 
 What to keep for your app: `compile` turns a shader into a pipeline or a readable message, without a panic.
+
+## Credits
+
+The starting shader builds on Inigo Quilez's [Domain warping](https://iquilezles.org/articles/warp/) (MIT) and Evan
+Wallace's [anti-aliased lines](https://madebyevan.com/shaders/grid/) (CC0).
