@@ -421,6 +421,13 @@ impl WgpuContext {
         } else {
             device_features
         } | (adapter.features() & options.optional_features);
+        // GPUI-3D: a desktop GPU accepts shaders that phones refuse. This holds it
+        // to the limits WebGPU guarantees everywhere, to find out before a phone does.
+        let limits = if std::env::var_os("GPUI_BASELINE_LIMITS").is_some() {
+            wgpu::Limits::default()
+        } else {
+            adapter.limits()
+        };
         let descriptor = wgpu::DeviceDescriptor {
                 label: None,
                 required_features: device_features,
@@ -437,7 +444,7 @@ impl WgpuContext {
                     } else {
                         512
                     },
-                    ..adapter.limits()
+                    ..limits
                 },
                 ..Default::default()
         };

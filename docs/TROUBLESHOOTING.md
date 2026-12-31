@@ -59,6 +59,7 @@ and per API is on the benchmark page (see `.github/workflows/bench.yml`).
 | `GPUI3D_TIME=1.3` | Freezes the scene at that second. |
 | `GPUI3D_SIZE=960x600` | Size of the window. |
 | `GPUI3D_BENCH=5` | Draws without a limit for 5 s, prints JSON, quits. |
+| `GPUI_BASELINE_LIMITS=1` | wgpu only: the limits every phone meets, on your desktop. |
 | `GPUI_FRAME_DUMP=frame.png` | Writes what the window shows, twice a second, read back from the GPU. |
 | `GPUI_3D_FEATURES=glass` | Panels blur the 3D behind them. |
 | `WGPU_BACKEND=vulkan\|dx12\|metal\|gl` | The API under wgpu. |
@@ -69,7 +70,21 @@ and per API is on the benchmark page (see `.github/workflows/bench.yml`).
 
 ## What is and is not tested
 
-STATUSTABLE
+Every row runs in CI, on **software or virtual** GPUs. "Compared" means pixel by pixel.
+
+| System | API | Checked on every push |
+|---|---|---|
+| Linux | Vulkan | Native compared with wgpu; the six demos and the gallery under a phone's limits; GPUI's own tests on the native renderer |
+| Windows | Direct3D 12 | Native compared with wgpu |
+| Windows | OpenGL, Vulkan | Native compared with native Direct3D 12 |
+| macOS | Metal | Native compared with wgpu |
+| Android | wgpu on Vulkan | The gallery on its shader playground, in an emulator: starts, leaves the screen and comes back, takes a finger drag |
+| iPhone, iPad | wgpu on Metal | The gallery on its shader playground, in a simulator: starts and draws. The build for a real device compiles |
+
+**Not tested:** a real graphics card (the `gpu` job is ready but needs a runner), a real phone
+or how fast the heavier demos run on one,
+Wayland, two GPUs in one machine, HDR displays.
+
 
 - OpenGL uses WGL: Windows only.
 - When the GPU is lost (a driver reset or update), a wgpu build makes a new device and goes on.

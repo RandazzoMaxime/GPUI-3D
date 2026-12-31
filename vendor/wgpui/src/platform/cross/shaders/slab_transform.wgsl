@@ -1,6 +1,7 @@
 // Per-layer transform uniform, injected ahead of every shader whose pipeline
 // can draw spliced layer-slab content. The bind group sits at the highest
-// position in each pipeline layout; `{SLAB_TRANSFORM_GROUP}` is replaced by
+// position in each pipeline layout, or at 1 for text (GPUI-3D: with the colour
+// settings, to stay within 4 groups); `{SLAB_TRANSFORM_GROUP}` is replaced by
 // the renderer before module creation, since WGSL has no include mechanism.
 //
 // Packed instance data carries coordinates relative to its layer's origin;

@@ -55,6 +55,7 @@ jobs:
       - name: Every demo draws
         run: |
           cargo build --locked $(printf -- '-p demo-%s ' volume postfx meadow galaxy ocean playground gallery)
+          export GPUI_BASELINE_LIMITS=1 # what a phone allows, so a phone is not the first to refuse
           for demo in volume postfx meadow galaxy ocean playground gallery; do
             xvfb-run -a target/debug/gpui3d-check shot target/debug/demo-$demo frames/demo-$demo.png
           done

@@ -165,6 +165,14 @@ fn slab_shader_source(name: &str, group: u32, body: &'static str) -> std::borrow
         ));
     }
 
+    // GPUI-3D: phones often offer 4 bind groups, the minimum WebGPU asks for, and
+    // this shader had 5. Its colour settings move in beside the transform.
+    if name == "mono_sprites" {
+        const PATTERN: &str = "@group(1) @binding(0) var<uniform> color_adjustments";
+        assert!(source.matches(PATTERN).count() == 1, "{name}: color adjustments binding drifted");
+        source = source.replace(PATTERN, "@group(1) @binding(1) var<uniform> color_adjustments");
+    }
+
     for (shader, pattern, replacement) in FRAGMENT_TRANSLATE_EDITS {
         if *shader != name {
             continue;
@@ -258,7 +266,8 @@ struct WgpuPipelines {
     globals_bind_group_layout: wgpu::BindGroupLayout,
 
     globals_bind_group: wgpu::BindGroup,
-    color_adjustments_bind_group: wgpu::BindGroup,
+    /// GPUI-3D: bound beside the layer transform, see `slab_shader_source`.
+    color_adjustments_buffer: wgpu::Buffer,
 
     quads_pipeline: wgpu::RenderPipeline,
     shadows_pipeline: wgpu::RenderPipeline,
@@ -323,7 +332,7 @@ impl WgpuPipelines {
                     label: Some("mono_sprites shader"),
                     source: wgpu::ShaderSource::Wgsl(slab_shader_source(
                         "mono_sprites",
-                        4,
+                        1,
                         concat!(
                             include_str!("shaders/mono_sprites.wgsl"),
                             include_str!("shaders/text_correction.wgsl")
@@ -381,23 +390,6 @@ impl WgpuPipelines {
                     }],
                 });
 
-        let color_adjustments_bind_group_layout =
-            context
-                .device
-                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some("color_adjustments_bind_group_layout"),
-                    entries: &[wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    }],
-                });
-
         let sprites_bind_group_layout =
             context
                 .device
@@ -438,6 +430,15 @@ impl WgpuPipelines {
                                 std::num::NonZeroU64::new(std::mem::size_of::<GpuLayerTransform>() as u64)
                                     .expect("non-zero transform size"),
                             ),
+                        },
+                        count: None,
+                    }, wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
                         },
                         count: None,
                     }],
@@ -612,10 +613,9 @@ impl WgpuPipelines {
                     label: Some("Mono sprites pipeline layout"),
                     bind_group_layouts: &[
                         Some(&globals_bind_group_layout),
-                        Some(&color_adjustments_bind_group_layout),
+                        Some(&layer_transform_bind_group_layout),
                         Some(&sprites_bind_group_layout),
                         Some(&mono_sprites_bind_group_layout),
-                        Some(&layer_transform_bind_group_layout),
                     ],
                     immediate_size: 0,
                 });
@@ -720,22 +720,6 @@ impl WgpuPipelines {
                 }],
             });
 
-        let color_adjustments_bind_group =
-            context
-                .device
-                .create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("color_adjustments_bind_group"),
-                    layout: &color_adjustments_bind_group_layout,
-                    entries: &[wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: color_adjustments_buffer,
-                            offset: 0,
-                            size: None,
-                        }),
-                    }],
-                });
-
         // ---- Paths pipeline ------------------------------------------------
         let paths_shader = context
             .device
@@ -793,7 +777,7 @@ impl WgpuPipelines {
             globals_bind_group_layout,
 
             globals_bind_group,
-            color_adjustments_bind_group,
+            color_adjustments_buffer: color_adjustments_buffer.clone(),
 
             quads_pipeline: context.device.create_render_pipeline(
                 &wgpu::RenderPipelineDescriptor {
@@ -1077,7 +1061,6 @@ enum LegacyBuffer {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BoundGroupId {
     Globals,
-    ColorAdjustments,
     /// The layer transform uniform at a specific dynamic offset. Legacy
     /// draws always use offset 0 (the identity slot); slab draws use
     /// `slot * stride` for their layer.
@@ -1087,8 +1070,9 @@ enum BoundGroupId {
     SpriteTexture(u32, crate::AtlasTextureKind),
 }
 
-/// Upper bound on bind-group slots any pipeline here uses (mono sprites: 5).
-const PASS_BIND_SLOTS: usize = 5;
+/// Upper bound on bind-group slots any pipeline here uses. GPUI-3D: 4, what every
+/// phone offers.
+const PASS_BIND_SLOTS: usize = 4;
 
 /// What the current render pass has bound, so redundant
 /// `set_pipeline`/`set_bind_group` calls can be skipped.
@@ -1294,6 +1278,9 @@ impl SlabGroupCache {
                     )
                     .expect("non-zero transform size")),
                 }),
+            }, wgpu::BindGroupEntry {
+                binding: 1,
+                resource: pipelines.color_adjustments_buffer.as_entire_binding(),
             }],
         });
         self.transforms = Some(group);
@@ -4055,7 +4042,7 @@ impl WgpuRenderer {
 
                         pass_state.set_pipeline(&mut pass, DrawPipelineId::MonoSprites, &self.pipelines.mono_sprites_pipeline);
                         pass_state.set_bind_group(&mut pass, 0, BoundGroupId::Globals, &self.pipelines.globals_bind_group, &[]);
-                        pass_state.set_bind_group(&mut pass, 1, BoundGroupId::ColorAdjustments, &self.pipelines.color_adjustments_bind_group, &[]);
+                        pass_state.set_bind_group(&mut pass, 1, BoundGroupId::LayerTransform(0), &layer_transform_bind_group, &[0]);
                         pass_state.set_bind_group(
                             &mut pass,
                             2,
@@ -4064,7 +4051,6 @@ impl WgpuRenderer {
                             &[],
                         );
                         pass_state.set_bind_group(&mut pass, 3, BoundGroupId::LegacyBuffer(LegacyBuffer::MonoSprites), &mono_sprites_bind_group, &[]);
-                        pass_state.set_bind_group(&mut pass, 4, BoundGroupId::LayerTransform(0), &layer_transform_bind_group, &[0]);
                         pass.draw(
                             0..4,
                             mono_sprites_first_instance..mono_sprites_first_instance + count,
@@ -5115,7 +5101,7 @@ fn flush_slab_run_with_state(
                 };
                 state.set_pipeline(pass, DrawPipelineId::MonoSprites, &pipelines.mono_sprites_pipeline);
                 state.set_bind_group(pass, 0, BoundGroupId::Globals, globals_bind_group, &[]);
-                state.set_bind_group(pass, 1, BoundGroupId::ColorAdjustments, &pipelines.color_adjustments_bind_group, &[]);
+                state.set_bind_group(pass, 1, transform_id, &groups.layer_transform, &dynamic_offsets);
                 state.set_bind_group(
                     pass,
                     2,
@@ -5124,7 +5110,6 @@ fn flush_slab_run_with_state(
                     &[],
                 );
                 state.set_bind_group(pass, 3, BoundGroupId::SlabStorage(SlabKind::MonoSprites), &groups.mono_sprites, &[]);
-                state.set_bind_group(pass, 4, transform_id, &groups.layer_transform, &dynamic_offsets);
                 pass.draw(0..4, range_base..range_base + run.count);
             }
             SlabKind::PolySprites => {

@@ -31,8 +31,9 @@ Every change is marked `GPUI-3D` in the source.
 | `Cargo.toml`, `src/gpui.rs` | wgpu is optional; a native build puts `native-gpu` under its name |
 | `src/elements/native_surface.rs` | Native handles of a surface |
 | `src/platform/cross/surface_registry.rs` | New surface buffers are cleared for native engines |
-| `src/platform/cross/render_context.rs` | Features no UI shader uses are optional on phones and native builds |
+| `src/platform/cross/render_context.rs` | Features no UI shader uses are optional on phones and native builds; `GPUI_BASELINE_LIMITS` |
 | `src/platform/cross/renderer.rs`, `src/frame_dump.rs` | `GPUI_FRAME_DUMP`; the layer of a native Metal surface |
+| `src/platform/cross/renderer.rs`, `shaders/slab_transform.wgsl` | Text uses 4 bind groups, not 5: most phones stop at 4 |
 | `src/platform/cross/{mobile,touch}.rs`, `build.rs` | Phones: touch, safe area, no desktop services |
 | `src/platform/cross/{platform,window}.rs`, `src/platform.rs`, `src/window.rs` | Where those are called |
 
