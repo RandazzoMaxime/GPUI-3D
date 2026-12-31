@@ -15,6 +15,7 @@ mod text;
 mod transition;
 mod uniform_list;
 mod virtual_list;
+mod native_surface;
 mod wgpu_surface;
 
 pub use anchored::*;
@@ -32,6 +33,7 @@ pub use svg::*;
 pub use text::*;
 pub use uniform_list::*;
 pub use virtual_list::*;
+pub use native_surface::*;
 pub use wgpu_surface::*;
 pub use scroll_buffer::{
     inflate_for_buffer, prepare_scroll_buffer, with_buffer_mask, ScrollBufferFrame,

@@ -314,6 +314,10 @@ impl WgpuContext {
         options: &WgpuOptions,
         surface: Option<&wgpu::Surface<'_>>,
     ) -> anyhow::Result<Self> {
+        // GPUI-3D: no shader of the UI uses any of these. Phones often lack them and
+        // native builds have no feature flags, so there they are taken when offered.
+        const OPTIONAL_FEATURES: bool =
+            cfg!(any(not(feature = "wgpu"), target_os = "android", target_os = "ios"));
         // Features WGPUI itself needs for its rendering pipeline.
         let wgpui_features = wgpu::Features::TEXTURE_BINDING_ARRAY
             | wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING
@@ -356,7 +360,9 @@ impl WgpuContext {
         let profiling_features = wgpu::Features::MULTI_DRAW_INDIRECT_COUNT
             | wgpu::Features::TIMESTAMP_QUERY
             | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
-        let (required_features, optional_features) = if cfg!(target_os = "macos") {
+        let (required_features, optional_features) = if OPTIONAL_FEATURES {
+            (options.additional_features, wgpui_features | profiling_features)
+        } else if cfg!(target_os = "macos") {
             (required_features, profiling_features)
         } else {
             (required_features | profiling_features, wgpu::Features::empty())
@@ -424,7 +430,11 @@ impl WgpuContext {
                     wgpu::ExperimentalFeatures::disabled()
                 },
                 required_limits: wgpu::Limits {
-                    max_binding_array_elements_per_shader_stage: 512,
+                    max_binding_array_elements_per_shader_stage: if OPTIONAL_FEATURES {
+                        adapter.limits().max_binding_array_elements_per_shader_stage
+                    } else {
+                        512
+                    },
                     ..adapter.limits()
                 },
                 ..Default::default()
