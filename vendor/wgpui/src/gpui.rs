@@ -190,6 +190,8 @@ pub use layer::{LayerId, LayerKey, LayerPolicy, LayerTransform};
 pub use texture_export::{ExportedTexture, TextureExport};
 pub use path_builder::*;
 pub use platform::*;
+#[cfg(target_os = "android")]
+pub use platform::cross::mobile::{AndroidApp, set_android_app};
 pub use platform::cross::render_context::{WgpuDeviceFactory, WgpuGpuFactory, WgpuOptions};
 pub use platform::cross::renderer::{text_coverage_correction, TextCoverageCorrection};
 #[cfg(feature = "flamegraph")]

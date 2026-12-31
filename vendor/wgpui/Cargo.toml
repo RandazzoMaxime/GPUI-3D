@@ -130,7 +130,6 @@ wasm-bindgen = "0.2"
 web-time = "1.0"
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-clipboard-rs = { version = "0.3.5", default-features = false, features = ["image", "wayland"] }
 winit = "0.30.12"
 wgpu = { version = "31", optional = true, default-features = false, features = [
     "web",
@@ -141,13 +140,9 @@ wgpu = { version = "31", optional = true, default-features = false, features = [
     "wgsl",
     "fragile-send-sync-non-atomic-wasm",
 ] }
-arboard = { version = "3.6.1", features = ["wayland-data-control"] }
-font-kit = { version = "0.14.3", optional = true }
 http_client = { package = "gpui_ce_http_client", path = "http_client" }
 libc = "0.2"
 num_cpus = "1.13"
-open = "5.3.5"
-opener = { version = "0.8.4", features = ["reveal"] }
 parking = "2.0.0"
 postage = { version = "0.5", features = ["futures-traits"] }
 resvg = { version = "0.47.0", default-features = false, features = [
@@ -155,11 +150,23 @@ resvg = { version = "0.47.0", default-features = false, features = [
     "system-fonts",
     "memmap-fonts",
 ] }
-rfd = "0.18.0"
 smol = "2.0"
 usvg = { version = "0.47.0", default-features = false }
 
-[target.'cfg(not(any(target_family = "wasm", target_os = "macos")))'.dependencies]
+# GPUI-3D: desktop services, absent from phones.
+[target.'cfg(not(any(target_family = "wasm", target_os = "android", target_os = "ios")))'.dependencies]
+clipboard-rs = { version = "0.3.5", default-features = false, features = ["image", "wayland"] }
+arboard = { version = "3.6.1", features = ["wayland-data-control"] }
+font-kit = { version = "0.14.3", optional = true }
+open = "5.3.5"
+opener = { version = "0.8.4", features = ["reveal"] }
+rfd = "0.18.0"
+
+# GPUI-3D
+[target.'cfg(target_os = "android")'.dependencies]
+winit = { version = "0.30.12", features = ["android-native-activity"] }
+
+[target.'cfg(not(any(target_family = "wasm", target_os = "macos", target_os = "android", target_os = "ios")))'.dependencies]
 device_query = "4.0"
 
 # Precision touchpad scrolling (DirectManipulation) and the background

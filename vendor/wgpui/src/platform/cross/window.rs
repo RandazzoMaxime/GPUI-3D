@@ -541,6 +541,22 @@ impl CrossWindow {
         self.0.compositor.with_target(self.0.compositor_key, f)
     }
 
+    /// GPUI-3D: let go of the native window (Android, app in the background).
+    #[cfg(target_os = "android")]
+    pub(crate) fn drop_renderer(&self) {
+        self.0.compositor.remove(self.0.compositor_key);
+    }
+
+    /// GPUI-3D: draw again after [`Self::drop_renderer`], on the same device and atlas.
+    #[cfg(target_os = "android")]
+    pub(crate) fn restore_renderer(&self) {
+        if self.0.compositor.has_target(self.0.compositor_key) {
+            return;
+        }
+        let context = self.0.wgpu_context.borrow().clone();
+        self.rebuild_on(context);
+    }
+
     /// Move this window onto `context`'s device after the old one was lost:
     /// a new swapchain and renderer, an empty atlas, and a full redraw, since
     /// retained layers and cached views name atlas pages of the lost device.
@@ -678,6 +694,14 @@ impl PlatformWindow for CrossWindow {
             // Fallback to Light as the most common appearance across platforms.
             None => WindowAppearance::Light,
         }
+    }
+
+    #[cfg(gpui_mobile)]
+    fn safe_area_insets(&self) -> crate::Edges<Pixels> {
+        let scale = self.scale_factor();
+        let [top, right, bottom, left] =
+            super::mobile::covered_edges(self.window()).map(|edge| Pixels(edge / scale));
+        crate::Edges { top, right, bottom, left }
     }
 
     fn display(&self) -> Option<std::rc::Rc<dyn crate::PlatformDisplay>> {

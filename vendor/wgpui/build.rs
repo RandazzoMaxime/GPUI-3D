@@ -6,6 +6,12 @@ fn main() {
     // including tests and docs.
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rustc-check-cfg=cfg(gles)");
+    // GPUI-3D: Android and iOS, where the desktop services (dialogs, clipboard, global
+    // mouse state) do not exist.
+    println!("cargo::rustc-check-cfg=cfg(gpui_mobile)");
+    if matches!(std::env::var("CARGO_CFG_TARGET_OS").as_deref(), Ok("android" | "ios")) {
+        println!("cargo::rustc-cfg=gpui_mobile");
+    }
 
     // `gpui_dynamic_std`: `std` is linked as a shared library
     // (`-C prefer-dynamic`, which `.cargo/config.toml` sets). Code inside that

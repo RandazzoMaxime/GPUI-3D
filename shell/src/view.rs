@@ -11,44 +11,117 @@ use gpui::{
 
 use crate::render_thread::Shared;
 use crate::slider::SliderPanel;
-use crate::{Surface, api_name};
+use crate::{Engine, SURFACE_FORMAT, Surface, api_name};
+
+const HINT: &str = if cfg!(any(target_os = "android", target_os = "ios")) {
+    "One finger to orbit, two to zoom"
+} else {
+    "Drag to orbit, scroll to zoom"
+};
 
 pub(crate) struct Shell {
-    pub(crate) title: &'static str,
-    pub(crate) surface: Surface,
-    pub(crate) shared: Shared,
-    pub(crate) drag_from: Arc<Mutex<Option<Point<Pixels>>>>,
-    pub(crate) fps: Entity<FpsLabel>,
-    pub(crate) message: Entity<MessageLabel>,
-    pub(crate) sliders: Option<Entity<SliderPanel>>,
+    title: &'static str,
+    engines: Vec<Engine>,
+    current: usize,
+    session: Session,
+    drag_from: Arc<Mutex<Option<Point<Pixels>>>>,
+}
+
+/// One running engine and the views that show it. Dropping it stops the engine.
+struct Session {
+    surface: Surface,
+    shared: Shared,
+    fps: Entity<FpsLabel>,
+    message: Entity<MessageLabel>,
+    sliders: Option<Entity<SliderPanel>>,
+}
+
+impl Session {
+    fn start(engine: &Engine, window: &mut Window, cx: &mut Context<Shell>) -> Self {
+        let scale = window.scale_factor();
+        let viewport = window.viewport_size();
+        let pixels = |length: Pixels| ((f32::from(length) * scale) as u32).max(1);
+        // The element gives it its real size at the first layout.
+        let surface = window
+            .create_wgpu_surface(pixels(viewport.width), pixels(viewport.height), SURFACE_FORMAT)
+            .expect("no 3D surface on this platform");
+        let hz = (window.display(cx).and_then(|display| display.refresh_rate_millihertz()))
+            .map_or(60.0, |millihertz| f64::from(millihertz) / 1000.0);
+        let sliders = (engine.sliders)();
+        let shared = Shared {
+            camera: Arc::new(Mutex::new((engine.camera)())),
+            params: Arc::new(Mutex::new(sliders.iter().map(|slider| slider.default).collect())),
+            frames: Arc::default(),
+            message: Arc::default(),
+        };
+        (engine.spawn)(surface.clone(), shared.clone(), hz);
+        Self {
+            fps: cx.new(|cx| FpsLabel::new(&shared, cx)),
+            message: cx.new(|cx| MessageLabel::new(&shared, cx)),
+            sliders: (!sliders.is_empty()).then(|| cx.new(|_| SliderPanel::new(sliders, shared.params.clone()))),
+            surface,
+            shared,
+        }
+    }
 }
 
 impl Shell {
-    fn header(&self) -> impl IntoElement {
+    pub(crate) fn new(title: &'static str, engines: Vec<Engine>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let session = Session::start(&engines[0], window, cx);
+        Self { title, engines, current: 0, session, drag_from: Arc::default() }
+    }
+
+    fn header(&self) -> impl IntoElement + use<> {
         div()
             .flex()
             .items_center()
             .justify_between()
-            .px_6()
-            .py_4()
+            .px_4()
+            .py_3()
             .border_b_1()
             .border_color(rgb(0xe6e6ea))
-            .child(div().text_2xl().font_weight(FontWeight::BOLD).child(self.title))
+            .child(div().text_xl().font_weight(FontWeight::BOLD).child(self.title))
             .child(
                 div()
                     .flex()
                     .gap_4()
                     .text_sm()
                     .text_color(rgb(0x6b6b76))
-                    .child(api_name(&self.surface))
-                    .child(self.fps.clone()),
+                    .child(api_name(&self.session.surface))
+                    .child(self.session.fps.clone()),
             )
+    }
+
+    /// One tab per engine; nothing for a single one.
+    fn tabs(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let tab = |index: usize| {
+            let chosen = index == self.current;
+            div()
+                .id(("tab", index))
+                .px_3()
+                .py_1()
+                .rounded_full()
+                .cursor_pointer()
+                .text_sm()
+                .when(chosen, |tab| tab.bg(rgb(0x1a1a1f)).text_color(rgb(0xffffff)))
+                .when(!chosen, |tab| tab.hover(|tab| tab.bg(rgb(0xf0f0f3))))
+                .child(self.engines[index].name)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if this.current != index {
+                        this.current = index;
+                        this.session = Session::start(&this.engines[index], window, cx);
+                        cx.notify();
+                    }
+                }))
+        };
+        (self.engines.len() > 1)
+            .then(|| div().flex().flex_wrap().gap_1().px_3().py_2().children((0..self.engines.len()).map(tab)))
     }
 
     /// Drags and scrolls write the shared camera, with no `cx.notify()`: a gesture costs the
     /// UI nothing.
-    fn viewport(&self) -> impl IntoElement {
-        let (down, zoom) = (self.drag_from.clone(), self.shared.camera.clone());
+    fn viewport(&self) -> impl IntoElement + use<> {
+        let (down, zoom) = (self.drag_from.clone(), self.session.shared.camera.clone());
         div()
             .id("viewport")
             .size_full()
@@ -59,18 +132,24 @@ impl Shell {
             .on_scroll_wheel(move |event: &ScrollWheelEvent, _, _| {
                 zoom.lock().unwrap().zoom(f32::from(event.delta.pixel_delta(px(16.)).y));
             })
-            .child(wgpu_surface(self.surface.clone()).absolute().inset_0())
-            .child(div().absolute().bottom_3().left_3().right_3().child(self.message.clone()))
-            .children(self.sliders.clone().map(|panel| div().absolute().top_3().right_3().child(panel)))
+            .child(wgpu_surface(self.session.surface.clone()).absolute().inset_0())
+            .child(div().absolute().bottom_3().left_3().right_3().child(self.session.message.clone()))
+            .children(self.session.sliders.clone().map(|panel| div().absolute().top_3().right_3().child(panel)))
     }
 }
 
 impl Render for Shell {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let safe = window.safe_area_insets();
         let (moved, released) = (self.drag_from.clone(), self.drag_from.clone());
-        let orbit = self.shared.camera.clone();
+        let orbit = self.session.shared.camera.clone();
         div()
             .size_full()
+            // A phone's status bar, notch and home indicator.
+            .pt(safe.top)
+            .pr(safe.right)
+            .pb(safe.bottom)
+            .pl(safe.left)
             .flex()
             .flex_col()
             .bg(rgb(0xffffff))
@@ -88,9 +167,10 @@ impl Render for Shell {
             })
             .on_mouse_up(MouseButton::Left, move |_, _, _| *released.lock().unwrap() = None)
             .child(self.header())
+            .children(self.tabs(cx))
             .child(div().flex_1().min_h_0().child(self.viewport()))
             .child(
-                div().px_6().py_2().text_xs().text_color(rgb(0x9a9aa5)).child("Drag to orbit, scroll to zoom"),
+                div().px_4().py_2().text_xs().text_color(rgb(0x9a9aa5)).child(HINT),
             )
     }
 }

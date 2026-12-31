@@ -11,6 +11,8 @@ use cosmic_text::{
     FontFeatures as CosmicFontFeatures, FontSystem, Hinting, ShapeBuffer, ShapeLine, SwashCache,
     SwashContent,
 };
+#[cfg(gpui_mobile)]
+use super::mobile::font_kit;
 use itertools::Itertools;
 use parking_lot::RwLock;
 use pathfinder_geometry::{
@@ -84,6 +86,12 @@ impl CosmicTextSystem {
                 include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf").to_vec(),
             );
         }
+
+        // GPUI-3D: fontdb does not know where phones keep their fonts.
+        #[cfg(target_os = "android")]
+        font_system.db_mut().load_fonts_dir("/system/fonts");
+        #[cfg(target_os = "ios")]
+        font_system.db_mut().load_fonts_dir("/System/Library/Fonts");
 
         Self(RwLock::new(CosmicTextSystemState {
             font_system,

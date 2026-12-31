@@ -380,6 +380,10 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn scale_factor(&self) -> f32;
     fn appearance(&self) -> WindowAppearance;
     fn display(&self) -> Option<Rc<dyn PlatformDisplay>>;
+    /// GPUI-3D: see [`crate::Window::safe_area_insets`].
+    fn safe_area_insets(&self) -> crate::Edges<Pixels> {
+        crate::Edges::default()
+    }
     fn is_resizing(&self) -> bool {
         false
     }

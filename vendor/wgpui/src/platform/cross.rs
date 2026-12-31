@@ -5,6 +5,8 @@ pub mod dispatcher;
 pub mod keyboard;
 #[cfg(target_os = "macos")]
 mod macos_open_urls;
+#[cfg(gpui_mobile)]
+pub mod mobile;
 pub mod platform;
 pub mod render_context;
 pub mod renderer;
@@ -16,6 +18,8 @@ pub mod slab_gpu;
 pub(crate) mod surface_health;
 pub mod surface_registry;
 pub mod text_system;
+#[cfg(any(gpui_mobile, test))]
+pub(crate) mod touch;
 #[cfg(not(target_family = "wasm"))]
 mod thread_pool;
 pub mod window;

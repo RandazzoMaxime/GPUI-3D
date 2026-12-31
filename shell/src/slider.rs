@@ -90,7 +90,7 @@ impl SliderPanel {
 }
 
 impl Render for SliderPanel {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Window-wide, so a drag goes on when the pointer leaves the panel.
         let panel = cx.entity();
         let listeners = canvas(
@@ -105,7 +105,6 @@ impl Render for SliderPanel {
                 });
             },
         );
-        let _ = window;
         let values = self.values.lock().unwrap().clone();
         div()
             .id("sliders")
@@ -113,7 +112,10 @@ impl Render for SliderPanel {
             .w(px(200.))
             .p_3()
             .rounded_lg()
-            .bg(rgba(0xffffffd8))
+            .map(|panel| match crate::preview("glass") {
+                true => panel.bg(rgba(0xffffff70)).backdrop_blur(px(16.)),
+                false => panel.bg(rgba(0xffffffd8)),
+            })
             .border_1()
             .border_color(rgba(0x1a1a1f18))
             .text_xs()

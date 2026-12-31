@@ -1,5 +1,5 @@
 use crate::time_ext::Instant;
-#[cfg(not(any(target_family = "wasm", target_os = "macos")))]
+#[cfg(not(any(target_family = "wasm", target_os = "macos", gpui_mobile)))]
 use device_query::{DeviceQuery, DeviceState};
 use std::cell::Cell;
 use std::time::Duration;
@@ -29,7 +29,7 @@ pub struct ResizeDetector {
     /// Cached device_query state — cheap to call, avoids re-initializing each poll.
     /// `None` on Linux without an X display (pure Wayland), where `DeviceState::new`
     /// would panic; resizes then end on the idle deadline alone.
-    #[cfg(not(any(target_family = "wasm", target_os = "macos")))]
+    #[cfg(not(any(target_family = "wasm", target_os = "macos", gpui_mobile)))]
     device_state: Option<DeviceState>,
 }
 
@@ -41,7 +41,7 @@ impl ResizeDetector {
         Self {
             active: Cell::new(false),
             deadline: Cell::new(None),
-            #[cfg(not(any(target_family = "wasm", target_os = "macos")))]
+            #[cfg(not(any(target_family = "wasm", target_os = "macos", gpui_mobile)))]
             device_state: DeviceState::checked_new(),
         }
     }
@@ -55,7 +55,7 @@ impl ResizeDetector {
     #[cfg(any(not(target_os = "macos"), test))]
     pub fn is_resizing(&self) -> bool {
         self.is_resizing_with(|| {
-            #[cfg(not(any(target_family = "wasm", target_os = "macos")))]
+            #[cfg(not(any(target_family = "wasm", target_os = "macos", gpui_mobile)))]
             if let Some(device_state) = &self.device_state {
                 // device_query numbers buttons from 1, starting with the left button.
                 return device_state

@@ -17,8 +17,6 @@ pub mod slices;
 mod ui;
 mod view;
 
-use std::sync::{Arc, Mutex};
-
 use gpui::{App, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
 
 pub use camera::{FAR, FOV_Y, NEAR, OrbitCamera, Scene};
@@ -55,8 +53,28 @@ pub trait Renderer: 'static {
     }
 }
 
+/// An engine by name, for [`run_gallery`].
+#[derive(Clone, Copy)]
+pub struct Engine {
+    pub(crate) name: &'static str,
+    pub(crate) sliders: fn() -> &'static [Slider],
+    pub(crate) camera: fn() -> OrbitCamera,
+    pub(crate) spawn: fn(Surface, render_thread::Shared, f64),
+}
+
+impl Engine {
+    pub const fn new<R: Renderer>(name: &'static str) -> Self {
+        Self { name, sliders: R::sliders, camera: R::camera, spawn: render_thread::spawn::<R> }
+    }
+}
+
 /// Open the window and start `R` on its own thread. Returns when the app quits.
 pub fn run<R: Renderer>(title: &'static str, ui: Ui) {
+    run_gallery(title, vec![Engine::new::<R>(title)], ui);
+}
+
+/// Like [`run`], with a tab per engine. One engine runs at a time.
+pub fn run_gallery(title: &'static str, engines: Vec<Engine>, ui: Ui) {
     Application::with_wgpu_options(ui.options()).run(move |cx: &mut App| {
         // Bundled, so text looks the same everywhere.
         let fonts = vec![
@@ -64,42 +82,23 @@ pub fn run<R: Renderer>(title: &'static str, ui: Ui) {
             include_bytes!("../../vendor/wgpui/assets/fonts/ibm-plex-sans/IBMPlexSans-Bold.ttf").as_slice().into(),
         ];
         cx.text_system().add_fonts(fonts).expect("bundled fonts");
-        open_window::<R>(title, cx);
+        let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions { title: Some(title.into()), ..Default::default() }),
+            ..Default::default()
+        };
+        cx.open_window(options, |window, cx| cx.new(|cx| view::Shell::new(title, engines, window, cx)))
+            .expect("the window did not open");
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         cx.activate(true);
     });
 }
 
-fn open_window<R: Renderer>(title: &'static str, cx: &mut App) {
-    let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
-        titlebar: Some(TitlebarOptions { title: Some(title.into()), ..Default::default() }),
-        ..Default::default()
-    };
-    cx.open_window(options, |window, cx| {
-        let scale = window.scale_factor();
-        let viewport = window.viewport_size();
-        let pixels = |length: gpui::Pixels| ((f32::from(length) * scale) as u32).max(1);
-        let surface = window
-            .create_wgpu_surface(pixels(viewport.width), pixels(viewport.height), SURFACE_FORMAT)
-            .expect("no 3D surface on this platform");
-        let hz = (window.display(cx).and_then(|display| display.refresh_rate_millihertz()))
-            .map_or(60.0, |millihertz| f64::from(millihertz) / 1000.0);
-        let shared = render_thread::Shared {
-            camera: Arc::new(Mutex::new(R::camera())),
-            params: Arc::new(Mutex::new(R::sliders().iter().map(|slider| slider.default).collect())),
-            frames: Arc::default(),
-            message: Arc::default(),
-        };
-        render_thread::spawn::<R>(surface.clone(), shared.clone(), hz);
-        let fps = cx.new(|cx| view::FpsLabel::new(&shared, cx));
-        let sliders = (!R::sliders().is_empty())
-            .then(|| cx.new(|_| slider::SliderPanel::new(R::sliders(), shared.params.clone())));
-        let message = cx.new(|cx| view::MessageLabel::new(&shared, cx));
-        cx.new(|_| view::Shell { title, message, surface, shared, drag_from: Arc::default(), fps, sliders })
-    })
-    .expect("the window did not open");
+/// Whether `GPUI_3D_FEATURES` (comma-separated) names `feature`. Known: `glass`, panels
+/// that blur the 3D behind them.
+pub(crate) fn preview(feature: &str) -> bool {
+    std::env::var("GPUI_3D_FEATURES").is_ok_and(|list| list.split(',').any(|name| name.trim() == feature))
 }
 
 /// The API the UI and the engine share, for display.
