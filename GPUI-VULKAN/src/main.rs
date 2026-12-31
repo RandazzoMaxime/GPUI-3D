@@ -50,7 +50,7 @@ impl Renderer for VulkanCube {
         let Some(NativeDevice::Vulkan { instance, physical_device, device, queue, queue_family_index }) =
             surface.native_device()
         else {
-            panic!("GPUI ne tourne pas sur Vulkan (MoltenVK absent sur macOS ?)");
+            panic!("GPUI drew with something else: build this variant alone (cargo run -p gpui-vulkan)");
         };
         let entry = unsafe { ash::Entry::load() }.expect("chargeur Vulkan");
         let instance = unsafe { ash::Instance::load(entry.static_fn(), vk::Instance::from_raw(instance)) };

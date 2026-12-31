@@ -42,7 +42,11 @@ fn draw_loop<R: Renderer>(surface: &Surface, shared: &Shared, hz: f64) {
         // Held across encoding, submit and publish: a window resize waits for it.
         let guard = surface.submit_guard();
         if renderer.render(surface, &scene) {
-            shared.frames.fetch_add(1, Ordering::Relaxed);
+            let frames = shared.frames.fetch_add(1, Ordering::Relaxed) + 1;
+            // Frame 1, 2, 4, 8...: enough to follow a start on a phone.
+            if frames.is_power_of_two() {
+                log::info!("engine: frame {frames} after {:.1?}", start.elapsed());
+            }
         }
         drop(guard);
         *shared.message.lock().unwrap() = renderer.message();

@@ -11,15 +11,23 @@ picture() { adb exec-out screencap -p > "frames/android-$1.png"; }
 
 adb install -r "$apk"
 adb logcat -c
-adb shell am start -W -n $package/android.app.NativeActivity
-sleep 25
+# The lightest engine: the emulator draws in software.
+adb shell setprop debug.gpui3d.env "GPUI3D_ENGINE=Shader"
+adb shell am start -n $package/android.app.NativeActivity
+for _ in $(seq 60); do
+    adb logcat -d -s gpui3d | grep -q "engine: frame 8 " && break
+    sleep 2
+done
 alive "at start"
+adb logcat -d -s gpui3d | grep -v "wgpu_hal" | tail -40
+adb logcat -d -s gpui3d | grep -q "engine: frame 8 " || { echo "the engine never drew 8 frames" >&2; exit 1; }
+sleep 5
 picture start
 
 adb shell input keyevent KEYCODE_HOME
 sleep 3
 alive "in the background"
-adb shell am start -W -n $package/android.app.NativeActivity
+adb shell am start -n $package/android.app.NativeActivity
 sleep 10
 alive "back on screen"
 picture resumed
@@ -29,6 +37,7 @@ sleep 3
 alive "after a drag"
 picture dragged
 
-adb logcat -d -s gpui3d | tail -20
+adb logcat -d -s gpui3d | grep -v "wgpu_hal" | tail -40
 cargo run -q -p gpui3d-check -- picture frames/android-start.png
 cargo run -q -p gpui3d-check -- picture frames/android-resumed.png
+cargo run -q -p gpui3d-check -- picture frames/android-dragged.png

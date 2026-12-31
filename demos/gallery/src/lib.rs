@@ -22,6 +22,21 @@ fn android_main(app: gpui::AndroidApp) {
     android_logger::init_once(
         android_logger::Config::default().with_max_level(log::LevelFilter::Info).with_tag("gpui3d"),
     );
+    environment_from_property();
     gpui::set_android_app(app);
     run();
+}
+
+/// An app has no command line: `adb shell setprop debug.gpui3d.env "GPUI3D_ENGINE=Ocean"`
+/// sets environment variables (separated by spaces) for the next start.
+#[cfg(target_os = "android")]
+fn environment_from_property() {
+    let Ok(output) = std::process::Command::new("getprop").arg("debug.gpui3d.env").output() else { return };
+    for (name, value) in
+        String::from_utf8_lossy(&output.stdout).split_whitespace().filter_map(|pair| pair.split_once('='))
+    {
+        log::info!("{name}={value}");
+        // SAFETY: first thing in `android_main`, before any thread of ours exists.
+        unsafe { std::env::set_var(name, value) };
+    }
 }

@@ -48,7 +48,7 @@ struct Target {
 impl Renderer for OpenGlCube {
     fn new(surface: &Surface) -> Self {
         let Some(NativeDevice::OpenGl { context, pixel_format }) = surface.native_device() else {
-            panic!("GPUI ne tourne pas sur OpenGL");
+            panic!("GPUI drew with something else: build this variant alone (cargo run -p gpui-opengl)");
         };
         let wgl = {
             // Le contexte de l'UI ne doit être courant nulle part pendant le partage.

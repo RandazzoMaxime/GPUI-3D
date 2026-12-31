@@ -8,7 +8,7 @@ mkdir -p frames
 device=$(xcrun simctl list devices available | grep -m1 -E '^ +iPhone' | grep -oE '[0-9A-F-]{36}')
 xcrun simctl bootstatus "$device" -b
 xcrun simctl install "$device" "$app"
-xcrun simctl launch --console-pty "$device" $bundle_id > frames/ios.log 2>&1 &
+SIMCTL_CHILD_GPUI3D_ENGINE=Shader xcrun simctl launch --console-pty "$device" $bundle_id > frames/ios.log 2>&1 &
 sleep 30
 xcrun simctl io "$device" screenshot frames/ios.png
 tail -20 frames/ios.log
