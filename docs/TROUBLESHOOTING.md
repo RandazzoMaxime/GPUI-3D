@@ -41,7 +41,13 @@ Compare with another API before you search: `GPUI3D_TIME=1.3` freezes the scene,
 `GPUI3D_BENCH=6`, the cube with the whole window composed around it, 960 x 600, release build,
 4-core virtual machine, Linux, llvmpipe (**software** rendering):
 
-BENCHTABLE
+| | Mean frame | 99th percentile |
+|---|---|---|
+| Vulkan, native | 0.58 ms | 0.99 ms |
+| Vulkan, wgpu | 0.85 ms | 1.37 ms |
+
+Medians of three runs. The scene has almost nothing to draw, so most of a frame is
+overhead: expect the gap to shrink as the engine does more.
 
 A real GPU changes every number; `tools/gpu-check.sh` prints yours. The history per commit
 and per API is on the benchmark page (see `.github/workflows/bench.yml`).

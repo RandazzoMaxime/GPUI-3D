@@ -15,26 +15,8 @@ vendor/wgpui/
   Licensed under the Apache License, Version 2.0 (vendor/wgpui/LICENSE-APACHE).
 
   Modified by the GPUI-3D contributors. Changes are marked with "GPUI-3D" in
-  comments; the main ones are:
-  - the UI renderer made generic over an internal GPU layer
-    (src/platform/cross/hal.rs), with native Vulkan, Direct3D 12, OpenGL and
-    Metal implementations next to wgpu (src/platform/cross/hal/);
-  - build-time translation of the UI's WGSL shaders with naga (build.rs);
-  - a backend-neutral external-rendering surface with native handles
-    (src/elements/gpu_surface.rs) and the renderer backend selection
-    (src/platform/cross/gpu.rs);
-  - the GPUI_FRAME_DUMP frame capture used to verify the backends.
-
-vendor/priority-threadpool/
-  priority-threadpool (https://github.com/tristanpoland/priority-threadpool).
-  Copyright (c) 2026 Maxine DeAndrade. MIT License
-  (vendor/priority-threadpool/LICENSE). Modified by the GPUI-3D contributors
-  (fix for a lost-job race in fetch_add/push).
-
-vendor/priority-threadpool/crates/lockfree/
-  lockfree (https://gitlab.com/bzim/lockfree/).
-  Copyright (c) 2018 brunoczim. MIT License
-  (vendor/priority-threadpool/crates/lockfree/LICENSE).
+  comments and listed in docs/UPSTREAM.md. The upstream commit is in
+  vendor/wgpui/UPSTREAM.
 
 vendor/wgpui/assets/fonts/ibm-plex-sans/
   IBM Plex Sans. Copyright 2017 IBM Corp. SIL Open Font License 1.1
@@ -43,3 +25,30 @@ vendor/wgpui/assets/fonts/ibm-plex-sans/
 vendor/wgpui/assets/fonts/lilex/
   Lilex. Copyright 2019 The Lilex Project Authors. SIL Open Font License 1.1
   (vendor/wgpui/assets/fonts/lilex/OFL.txt).
+
+Two functions in our shaders are adapted from MIT-licensed work:
+  - wave_height in demos/ocean/src/ocean.wgsl, from "Very fast procedural ocean",
+    Copyright (c) 2017-2024 afl_ext (https://www.shadertoy.com/view/MdXyzX);
+  - hash31 in shell/src/prelude.wgsl, from "Hash without Sine",
+    Copyright (c) 2014 David Hoskins (https://www.shadertoy.com/view/4djSRW).
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all
+  copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
+
+The tone mapping curve in shell/src/prelude.wgsl is Krzysztof Narkowicz's fit of
+ACES (public domain, CC0).
