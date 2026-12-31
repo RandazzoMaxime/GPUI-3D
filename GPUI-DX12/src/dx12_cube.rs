@@ -54,7 +54,7 @@ struct Frame {
 impl Renderer for Dx12Cube {
     fn new(surface: &Surface) -> Self {
         let Some(NativeDevice::Dx12 { device, queue }) = surface.native_device() else {
-            panic!("GPUI ne tourne pas sur D3D12");
+            panic!("GPUI drew with something else: build this variant alone (cargo run -p gpui-dx12)");
         };
         // Pointeurs empruntés à GPUI : `clone` = AddRef.
         let device = unsafe { ID3D12Device::from_raw_borrowed(&device) }.expect("ID3D12Device").clone();

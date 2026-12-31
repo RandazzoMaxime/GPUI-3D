@@ -16,8 +16,8 @@ type Result<T> = std::result::Result<T, String>;
 const SIZE: &str = "960x600";
 /// A software GPU on a busy runner takes its time.
 const PATIENCE: Duration = Duration::from_secs(90);
-/// After the first dump, for the fonts, the layout and the engine to settle.
-const SETTLE: Duration = Duration::from_secs(4);
+/// After the first frame with 3D, for the layout to settle.
+const SETTLE: Duration = Duration::from_secs(2);
 /// Largest difference of a channel that is rounding, not a bug.
 const ROUNDING: u8 = 2;
 /// Share of pixels allowed past it: the edges of triangles.
@@ -59,21 +59,18 @@ fn shot(exe: &str, out: &Path) -> Result<String> {
         .spawn()
         .map_err(|error| format!("{exe}: {error}"))?;
     let started = Instant::now();
-    let mut first_dump = None;
+    let mut seen = None;
     let outcome = loop {
         if let Some(status) = app.try_wait().map_err(|error| error.to_string())? {
             break Err(format!("{exe} stopped by itself: {status}"));
         }
-        if first_dump.is_none() && out.exists() {
-            first_dump = Some(Instant::now());
+        // The interface comes first, the 3D when its pipelines are ready.
+        let now = if out.exists() { picture(out) } else { Err(format!("{exe} wrote no frame")) };
+        match now {
+            Ok(_) if seen.get_or_insert_with(Instant::now).elapsed() > SETTLE => break Ok(()),
+            Err(error) if started.elapsed() > PATIENCE => break Err(error),
+            _ => std::thread::sleep(Duration::from_millis(300)),
         }
-        if first_dump.is_some_and(|at: Instant| at.elapsed() > SETTLE) {
-            break Ok(());
-        }
-        if started.elapsed() > PATIENCE {
-            break Err(format!("{exe} drew no frame in {PATIENCE:?}"));
-        }
-        std::thread::sleep(Duration::from_millis(100));
     };
     app.kill().ok();
     app.wait().ok();
@@ -85,8 +82,14 @@ fn picture(out: &Path) -> Result<String> {
     let frame = open(out)?;
     let colours = distinct_colours(&frame);
     // A window with its UI but no 3D has a few dozen: background, text and its antialiasing.
-    if colours < 150 {
-        return Err(format!("{}: only {colours} colours, the 3D is missing", out.display()));
+    // Mostly one colour: a splash screen, or an interface around nothing.
+    let background = commonest_share(&frame);
+    if colours < 150 || background > 0.93 {
+        return Err(format!(
+            "{}: {colours} colours, {:.0} % of one: the 3D is missing",
+            out.display(),
+            background * 100.0
+        ));
     }
     Ok(format!("{}: {}x{}, {colours} colours", out.display(), frame.width(), frame.height()))
 }
@@ -101,6 +104,18 @@ fn distinct_colours(frame: &image::RgbImage) -> usize {
     let colours: std::collections::HashSet<_> =
         frame.rows().skip(from as usize).flatten().map(|pixel| pixel.0).collect();
     colours.len()
+}
+
+/// The share of the commonest colour, below the header.
+fn commonest_share(frame: &image::RgbImage) -> f64 {
+    let from = (f64::from(frame.height()) * HEADER) as usize;
+    let mut counts = std::collections::HashMap::new();
+    let mut total = 0u32;
+    for pixel in frame.rows().skip(from).flatten() {
+        *counts.entry(pixel.0).or_insert(0u32) += 1;
+        total += 1;
+    }
+    f64::from(counts.values().max().copied().unwrap_or(0)) / f64::from(total.max(1))
 }
 
 fn diff(a: &Path, b: &Path) -> Result<String> {

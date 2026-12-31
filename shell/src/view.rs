@@ -21,9 +21,13 @@ pub(crate) struct Shell {
 
 impl Shell {
     pub(crate) fn new(title: &'static str, engines: Vec<Engine>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let viewport = cx.new(|cx| Viewport::new(&engines[0], window, cx));
+        // `GPUI3D_ENGINE=Ocean` opens a gallery on that tab.
+        let asked = std::env::var("GPUI3D_ENGINE").unwrap_or_default();
+        let current = engines.iter().position(|engine| engine.name.eq_ignore_ascii_case(&asked)).unwrap_or(0);
+        let viewport = cx.new(|cx| Viewport::new(&engines[current], window, cx));
         let fps = viewport.update(cx, |viewport, cx| viewport.fps(cx));
-        Self { title, engines, current: 0, viewport, fps }
+        log::info!("window: {:?}, scale {}", window.viewport_size(), window.scale_factor());
+        Self { title, engines, current, viewport, fps }
     }
 
     fn show(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
