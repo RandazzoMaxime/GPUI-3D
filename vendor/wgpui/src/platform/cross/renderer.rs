@@ -2475,8 +2475,16 @@ impl WgpuRenderer {
             return;
         };
         // SAFETY: Only the live layer's presentation policy is changed under its lock.
-        if let Some(metal) = unsafe { surface.as_hal::<wgpu::hal::api::Metal>() } {
+        #[cfg(feature = "wgpu")]
+        let metal = unsafe { surface.as_hal::<wgpu::hal::api::Metal>() };
+        // GPUI-3D: a native Metal surface hands its layer directly.
+        #[cfg(not(feature = "wgpu"))]
+        let metal = surface.metal_layer();
+        if let Some(metal) = metal {
+            #[cfg(feature = "wgpu")]
             let layer = metal.render_layer().lock();
+            #[cfg(not(feature = "wgpu"))]
+            let layer = metal;
             if layer.presentsWithTransaction() != resizing {
                 // Keep an old drawable at its intended scale while the window grows.
                 let gravity = if resizing {

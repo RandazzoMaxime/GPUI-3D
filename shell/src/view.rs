@@ -19,6 +19,7 @@ pub(crate) struct Shell {
     pub(crate) shared: Shared,
     pub(crate) drag_from: Arc<Mutex<Option<Point<Pixels>>>>,
     pub(crate) fps: Entity<FpsLabel>,
+    pub(crate) message: Entity<MessageLabel>,
     pub(crate) sliders: Option<Entity<SliderPanel>>,
 }
 
@@ -59,6 +60,7 @@ impl Shell {
                 zoom.lock().unwrap().zoom(f32::from(event.delta.pixel_delta(px(16.)).y));
             })
             .child(wgpu_surface(self.surface.clone()).absolute().inset_0())
+            .child(div().absolute().bottom_3().left_3().right_3().child(self.message.clone()))
             .children(self.sliders.clone().map(|panel| div().absolute().top_3().right_3().child(panel)))
     }
 }
@@ -93,29 +95,38 @@ impl Render for Shell {
     }
 }
 
-/// Its own view: notifying it twice a second does not touch the rest of the window.
+/// Call `update` on the view twice a second with the engine's side of things, until the view
+/// or the engine is gone. A small view of its own: notifying it does not touch the window.
+fn poll<V: 'static, T: Send + Sync + 'static>(
+    source: &Arc<T>,
+    cx: &mut Context<V>,
+    mut update: impl FnMut(&mut V, &T, &mut Context<V>) + 'static,
+) {
+    let source = Arc::downgrade(source);
+    cx.spawn(async move |this, cx| {
+        loop {
+            cx.background_executor().timer(Duration::from_millis(500)).await;
+            let Some(source) = source.upgrade() else { break };
+            if this.update(cx, |view, cx| update(view, &source, cx)).is_err() {
+                break;
+            }
+        }
+    })
+    .detach();
+}
+
 pub(crate) struct FpsLabel(String);
 
 impl FpsLabel {
     pub(crate) fn new(shared: &Shared, cx: &mut Context<Self>) -> Self {
-        let frames = Arc::downgrade(&shared.frames);
-        cx.spawn(async move |this, cx| {
-            let mut last = (Instant::now(), 0u64);
-            loop {
-                cx.background_executor().timer(Duration::from_millis(500)).await;
-                let Some(count) = frames.upgrade().map(|frames| frames.load(Ordering::Relaxed)) else { break };
-                let fps = (count - last.1) as f64 / last.0.elapsed().as_secs_f64();
-                last = (Instant::now(), count);
-                let shown = this.update(cx, |label, cx| {
-                    label.0 = format!("{fps:.0} fps");
-                    cx.notify();
-                });
-                if shown.is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
+        let mut last = (Instant::now(), 0u64);
+        poll(&shared.frames, cx, move |label: &mut Self, frames, cx| {
+            let count = frames.load(Ordering::Relaxed);
+            let fps = (count - last.1) as f64 / last.0.elapsed().as_secs_f64();
+            last = (Instant::now(), count);
+            label.0 = format!("{fps:.0} fps");
+            cx.notify();
+        });
         Self("… fps".into())
     }
 }
@@ -123,5 +134,29 @@ impl FpsLabel {
 impl Render for FpsLabel {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         div().child(self.0.clone())
+    }
+}
+
+/// [`crate::Renderer::message`], over the bottom of the viewport.
+pub(crate) struct MessageLabel(Option<String>);
+
+impl MessageLabel {
+    pub(crate) fn new(shared: &Shared, cx: &mut Context<Self>) -> Self {
+        poll(&shared.message, cx, |label: &mut Self, message, cx| {
+            let message = message.lock().unwrap().clone();
+            if label.0 != message {
+                label.0 = message;
+                cx.notify();
+            }
+        });
+        Self(None)
+    }
+}
+
+impl Render for MessageLabel {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div().children(self.0.clone().map(|message| {
+            div().p_3().rounded_lg().bg(rgb(0x2a1215)).text_color(rgb(0xffb4b4)).text_xs().child(message)
+        }))
     }
 }

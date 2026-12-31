@@ -176,7 +176,8 @@ pub(crate) trait Gpu: Sized + Send + Sync + 'static {
     type Encoder;
     type Pass<'a>;
     type Swapchain;
-    type Frame;
+    /// Presented from whichever thread drew it.
+    type Frame: Send;
 
     /// API que cette implémentation parle.
     const BACKEND: wgpu_types::Backend;
@@ -284,6 +285,11 @@ pub(crate) trait Gpu: Sized + Send + Sync + 'static {
     /// Poignées natives du device et de la queue (`None` : API sans interop native).
     fn native_device(&self) -> Option<NativeDevice>;
     fn native_texture(texture: &Self::Texture, view: &Self::TextureView) -> Option<NativeTexture>;
+
+    #[cfg(target_os = "macos")]
+    fn metal_layer(_swapchain: &Self::Swapchain) -> Option<objc2::rc::Retained<objc2_quartz_core::CAMetalLayer>> {
+        None
+    }
 
     /// Pixels de `texture`, lignes jointives, relus en bloquant après la dernière
     /// soumission (captures, tests). `None` : relecture non prise en charge.

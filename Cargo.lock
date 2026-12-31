@@ -980,6 +980,49 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 
 [[package]]
+name = "demo-galaxy"
+version = "0.2.0"
+dependencies = [
+ "gpui3d-shell",
+]
+
+[[package]]
+name = "demo-meadow"
+version = "0.2.0"
+dependencies = [
+ "gpui3d-shell",
+]
+
+[[package]]
+name = "demo-ocean"
+version = "0.2.0"
+dependencies = [
+ "gpui3d-shell",
+]
+
+[[package]]
+name = "demo-playground"
+version = "0.2.0"
+dependencies = [
+ "gpui3d-shell",
+ "pollster 1.0.3",
+]
+
+[[package]]
+name = "demo-postfx"
+version = "0.2.0"
+dependencies = [
+ "gpui3d-shell",
+]
+
+[[package]]
+name = "demo-volume"
+version = "0.2.0"
+dependencies = [
+ "gpui3d-shell",
+]
+
+[[package]]
 name = "derive_more"
 version = "2.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1821,8 +1864,10 @@ dependencies = [
 name = "gpui3d-shell"
 version = "0.2.0"
 dependencies = [
+ "bytemuck",
  "glam",
  "gpui-ce",
+ "image",
  "log",
  "wgpu",
 ]

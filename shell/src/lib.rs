@@ -8,8 +8,12 @@
 
 mod camera;
 mod cube;
+#[cfg(feature = "wgpu")]
+pub mod gpu;
 mod render_thread;
 mod slider;
+#[cfg(feature = "image")]
+pub mod slices;
 mod ui;
 mod view;
 
@@ -39,6 +43,11 @@ pub trait Renderer: 'static {
     /// Values to tune live. They reach [`Scene::params`] in this order.
     fn sliders() -> &'static [Slider] {
         &[]
+    }
+
+    /// Something to tell the user over the viewport (a shader error), or nothing.
+    fn message(&self) -> Option<String> {
+        None
     }
 
     fn camera() -> OrbitCamera {
@@ -81,23 +90,29 @@ fn open_window<R: Renderer>(title: &'static str, cx: &mut App) {
             camera: Arc::new(Mutex::new(R::camera())),
             params: Arc::new(Mutex::new(R::sliders().iter().map(|slider| slider.default).collect())),
             frames: Arc::default(),
+            message: Arc::default(),
         };
         render_thread::spawn::<R>(surface.clone(), shared.clone(), hz);
         let fps = cx.new(|cx| view::FpsLabel::new(&shared, cx));
         let sliders = (!R::sliders().is_empty())
             .then(|| cx.new(|_| slider::SliderPanel::new(R::sliders(), shared.params.clone())));
-        cx.new(|_| view::Shell { title, surface, shared, drag_from: Arc::default(), fps, sliders })
+        let message = cx.new(|cx| view::MessageLabel::new(&shared, cx));
+        cx.new(|_| view::Shell { title, message, surface, shared, drag_from: Arc::default(), fps, sliders })
     })
     .expect("the window did not open");
 }
 
 /// The API the UI and the engine share, for display.
-fn api_name(surface: &Surface) -> &'static str {
+fn api_name(surface: &Surface) -> String {
+    #[cfg(feature = "wgpu")]
+    return format!("wgpu on {:?}", surface.device().adapter_info().backend);
+    #[cfg(not(feature = "wgpu"))]
     match surface.native_device() {
         Some(NativeDevice::Metal { .. }) => "Metal",
         Some(NativeDevice::Vulkan { .. }) => "Vulkan",
         Some(NativeDevice::Dx12 { .. }) => "Direct3D 12",
         Some(NativeDevice::OpenGl { .. }) => "OpenGL",
-        None => "wgpu",
+        None => "unknown API",
     }
+    .into()
 }
