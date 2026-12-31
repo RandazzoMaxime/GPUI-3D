@@ -49,7 +49,7 @@ const SLAB_SHADERS: &[(&str, u32, &str)] = &[
     ("underlines", 2, include_str!("shaders/underlines.wgsl")),
     (
         "mono_sprites",
-        4,
+        1,
         concat!(
             include_str!("shaders/mono_sprites.wgsl"),
             include_str!("shaders/text_correction.wgsl")
@@ -120,6 +120,14 @@ fn fragment_stages_undo_the_translate_exactly_once_where_world_space_is_reread()
             *expected_calls,
             "{name}: fragment-stage translate-undo count"
         );
+    }
+}
+
+#[test]
+fn ui_shaders_keep_to_the_four_bind_groups_every_phone_offers() {
+    for (name, group, body) in SLAB_SHADERS {
+        let source = slab_shader_source(name, *group, body);
+        assert!(!source.contains("@group(4)"), "{name}: a fifth bind group");
     }
 }
 
@@ -254,6 +262,9 @@ impl PixelHarness {
                             .expect("non-zero transform size"),
                     ),
                 }),
+            }, wgpu::BindGroupEntry {
+                binding: 1,
+                resource: self.pipelines.color_adjustments_buffer.as_entire_binding(),
             }],
         })
     }
@@ -524,10 +535,9 @@ impl PixelHarness {
                         let tex_bg = self.texture_group(&tex.raw_view);
                         pass.set_pipeline(&self.pipelines.mono_sprites_pipeline);
                         pass.set_bind_group(0, &self.pipelines.globals_bind_group, &[]);
-                        pass.set_bind_group(1, &self.pipelines.color_adjustments_bind_group, &[]);
+                        pass.set_bind_group(1, &transform_bg, &[0]);
                         pass.set_bind_group(2, &tex_bg, &[]);
                         pass.set_bind_group(3, &mono_bg, &[]);
-                        pass.set_bind_group(4, &transform_bg, &[0]);
                         pass.draw(0..4, mono_first..mono_first + count);
                         mono_first += count;
                     }

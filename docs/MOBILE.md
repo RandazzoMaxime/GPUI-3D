@@ -48,7 +48,8 @@ app needs nothing special: its `main` is the entry point.
 - **Background.** Android takes the window back when the app leaves the screen. GPUI drops its
   swapchain and makes a new one on return. Your surface and your GPU resources stay.
 - **GPU.** Do not count on texture binding arrays, timestamps or indirect counts. Ask the
-  adapter, and keep to 4 bind groups.
+  adapter, and keep to 4 bind groups. `GPUI_BASELINE_LIMITS=1` holds a desktop wgpu build to
+  the limits every phone meets, so a shader too greedy fails on your desk first.
 - **Clipboard and dialogs.** Copy and paste stay inside the app. File dialogs and
   `open_url` do nothing.
 - **Text.** See the limits in [TROUBLESHOOTING.md](TROUBLESHOOTING.md#what-is-and-is-not-tested).
