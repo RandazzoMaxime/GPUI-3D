@@ -122,7 +122,7 @@ jobs:
       - name: The SDK parts the build needs
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358" > /dev/null
       - run: ANDROID_NDK_HOME= mobile/android/build.sh
-      - run: ANDROID_NDK_HOME= ABI=x86_64 mobile/android/build.sh
+      - run: ANDROID_NDK_HOME= KEEP_SYMBOLS=1 ABI=x86_64 mobile/android/build.sh
       - uses: actions/upload-artifact@v4
         with: { name: android-apk, path: "target/android/*.apk" }
       - name: Let the emulator use KVM

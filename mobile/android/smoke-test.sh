@@ -20,7 +20,13 @@ for _ in $(seq 60); do
 done
 alive "at start"
 adb logcat -d -s gpui3d | grep -v "wgpu_hal" | tail -40
-adb logcat -d -s gpui3d | grep -q "engine: frame 8 " || { echo "the engine never drew 8 frames" >&2; exit 1; }
+if ! adb logcat -d -s gpui3d | grep -q "engine: frame 8 "; then
+    picture stuck
+    echo "the engine never drew 8 frames; where its threads are:"
+    adb root > /dev/null; sleep 3
+    adb shell debuggerd -b "$(adb shell pidof $package)" | grep -vE "BuildId: .*\\(offset|^$" | grep -A14 -E 'name: (Thread-|render-3d|android_main|e.gpui3d|main|gpui)' | cut -c1-200 | head -150
+    exit 1
+fi
 sleep 5
 picture start
 

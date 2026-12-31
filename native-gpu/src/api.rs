@@ -5,6 +5,7 @@ use std::ops::{Deref, Range, RangeBounds};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
+pub use naga;
 use parking_lot::Mutex;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 pub use wgpu_types::{
@@ -61,6 +62,10 @@ pub enum ErrorFilter {
     Internal,
 }
 
+/// There is one adapter: nothing to choose.
+#[derive(Clone, Debug, Default)]
+pub struct RequestAdapterOptions {}
+
 /// See [`Error`].
 pub struct ErrorScopeGuard(());
 
@@ -101,6 +106,10 @@ impl Instance {
                 Vec::new()
             }
         })
+    }
+
+    pub fn request_adapter(&self, _options: &RequestAdapterOptions) -> impl Future<Output = Result<Adapter, Error>> {
+        ready(self.gpu().map(|gpu| Adapter { gpu }))
     }
 
     pub fn create_surface<'window>(

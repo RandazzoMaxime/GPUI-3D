@@ -15,7 +15,11 @@ runs:
           mkdir -p "$folder"
           cp "$RUNNER_TEMP"/mesa/x64/{opengl32,libgallium_wgl}.dll "$folder"
         done
-        echo "VK_DRIVER_FILES=$(cygpath -w "$RUNNER_TEMP/mesa/x64/lvp_icd.x86_64.json")" >> "$GITHUB_ENV"
+        # The registry, not VK_DRIVER_FILES: the loader ignores it for an administrator,
+        # which a runner is.
+        icd=$(cygpath -w "$RUNNER_TEMP/mesa/x64/lvp_icd.x86_64.json")
+        ls "$RUNNER_TEMP/mesa/x64/" | grep -i lvp
+        MSYS_NO_PATHCONV=1 reg add 'HKLM\SOFTWARE\Khronos\Vulkan\Drivers' /v "$icd" /t REG_DWORD /d 0 /f
         echo "GALLIUM_DRIVER=llvmpipe" >> "$GITHUB_ENV"
         # The Vulkan loader itself is not part of Windows.
         curl -fsSL -o runtime.zip https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-runtime-components.zip

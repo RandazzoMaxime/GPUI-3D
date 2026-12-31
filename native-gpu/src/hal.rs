@@ -194,6 +194,7 @@ pub(crate) trait Gpu: Sized + Send + Sync + 'static {
     fn buffer_size(buffer: &Self::Buffer) -> u64;
     fn write_buffer(&self, buffer: &Self::Buffer, offset: u64, data: &[u8]);
 
+    /// Remplie de zéros : le filtrage lit au bord d'une image les texels voisins de l'atlas.
     fn create_texture(
         &self,
         label: &str,

@@ -71,6 +71,22 @@ impl Shared {
         self.queue.commandBuffer().expect("command buffer Metal")
     }
 
+    /// Met des textures à zéro, avant tout ce qui sera committé ensuite.
+    fn clear(&self, textures: &[&MtlTexture]) {
+        let command_buffer = self.command_buffer();
+        for texture in textures {
+            let pass = MTLRenderPassDescriptor::new();
+            // SAFETY: l'attachement 0 existe toujours.
+            let color = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+            color.setTexture(Some(&texture.0.raw));
+            color.setLoadAction(MTLLoadAction::Clear);
+            color.setClearColor(MTLClearColor { red: 0.0, green: 0.0, blue: 0.0, alpha: 0.0 });
+            color.setStoreAction(MTLStoreAction::Store);
+            command_buffer.renderCommandEncoderWithDescriptor(&pass).expect("encodeur de rendu Metal").endEncoding();
+        }
+        command_buffer.commit();
+    }
+
     /// Copie les écritures en attente dans un command buffer committé avant tout autre.
     fn flush_uploads(&self) {
         let uploads = std::mem::take(&mut *self.pending.lock());
@@ -382,7 +398,7 @@ impl Gpu for MetalGpu {
         width: u32,
         height: u32,
         format: MTLPixelFormat,
-        usage: TextureUsage,
+        _usage: TextureUsage,
     ) -> MtlTexture {
         let (width, height) = (width.max(1), height.max(1));
         // SAFETY: descripteur 2D sans mip, format valide.
@@ -394,15 +410,14 @@ impl Gpu for MetalGpu {
                 false,
             )
         };
-        let mut texture_usage = MTLTextureUsage::ShaderRead;
-        if usage.contains(TextureUsage::RENDER_TARGET) {
-            texture_usage |= MTLTextureUsage::RenderTarget;
-        }
-        descriptor.setUsage(texture_usage);
+        // Cible aussi quand l'appelant ne le demande pas : une passe l'efface ci-dessous.
+        descriptor.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::RenderTarget);
         descriptor.setStorageMode(MTLStorageMode::Private);
         let raw =
             self.0.device.newTextureWithDescriptor(&descriptor).unwrap_or_else(|| panic!("texture Metal « {label} »"));
-        MtlTexture(Arc::new(TextureInner { raw, width, height }))
+        let texture = MtlTexture(Arc::new(TextureInner { raw, width, height }));
+        self.0.clear(&[&texture]);
+        texture
     }
 
     fn create_view(texture: &MtlTexture) -> MtlTextureView {
@@ -717,19 +732,8 @@ impl Gpu for MetalGpu {
 
     fn init_external_textures(&self, textures: [&MtlTexture; 3]) {
         self.0.flush_uploads();
-        let command_buffer = self.0.command_buffer();
         // Contrat des surfaces 3D : effacées avant le premier échantillonnage.
-        for texture in textures {
-            let pass = MTLRenderPassDescriptor::new();
-            // SAFETY: l'attachement 0 existe toujours.
-            let color = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
-            color.setTexture(Some(&texture.0.raw));
-            color.setLoadAction(MTLLoadAction::Clear);
-            color.setClearColor(MTLClearColor { red: 0.0, green: 0.0, blue: 0.0, alpha: 0.0 });
-            color.setStoreAction(MTLStoreAction::Store);
-            command_buffer.renderCommandEncoderWithDescriptor(&pass).expect("encodeur de rendu Metal").endEncoding();
-        }
-        command_buffer.commit();
+        self.0.clear(&textures);
     }
 
     fn queue_lock(&self) -> parking_lot::MutexGuard<'_, ()> {

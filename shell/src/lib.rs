@@ -80,6 +80,7 @@ pub fn run<R: Renderer>(title: &'static str, ui: Ui) {
 /// Like [`run`], with a tab per engine. One engine runs at a time.
 pub fn run_gallery(title: &'static str, engines: Vec<Engine>, ui: Ui) {
     Application::with_wgpu_options(ui.options()).run(move |cx: &mut App| {
+        log::info!("application started");
         // Bundled, so text looks the same everywhere.
         let fonts = vec![
             include_bytes!("../../vendor/wgpui/assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf").as_slice().into(),
@@ -95,6 +96,7 @@ pub fn run_gallery(title: &'static str, engines: Vec<Engine>, ui: Ui) {
         };
         cx.open_window(options, |window, cx| cx.new(|cx| view::Shell::new(title, engines, window, cx)))
             .expect("the window did not open");
+        log::info!("window opened");
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         cx.activate(true);
     });
