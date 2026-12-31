@@ -84,7 +84,7 @@ fn bench<R: Renderer>(surface: &Surface, shared: &Shared, length: Duration) {
 fn summary(mut times: Vec<f64>) -> String {
     times.sort_by(f64::total_cmp);
     let at = |share: f64| times.get((times.len() as f64 * share) as usize).copied().unwrap_or(0.0);
-    let mean = times.iter().sum::<f64>() / times.len().max(1) as f64;
+    let mean = times.iter().fold(0.0, |sum, time| sum + time) / times.len().max(1) as f64;
     format!(r#"{{"frames":{},"mean_ms":{mean:.4},"p50_ms":{:.4},"p99_ms":{:.4}}}"#, times.len(), at(0.5), at(0.99))
 }
 

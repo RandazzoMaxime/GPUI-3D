@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GPUI-3D benchmarks</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --page: light-dark(#f6f6f7, #111112);
+    --surface: light-dark(#ffffff, #191919);
+    --ink: light-dark(#191919, #efefef);
+    --quiet: light-dark(#666666, #9c9c9c);
+    --rule: light-dark(#e4e4e7, #2c2c2f);
+    --line: light-dark(#257de0, #338ced);
+  }
+  * { box-sizing: border-box }
+  body { margin: 0; background: var(--page); color: var(--ink); font: 15px/1.5 system-ui, sans-serif }
+  main { max-width: 1120px; margin: auto; padding: 32px 20px 64px }
+  h1 { font-size: 26px; margin: 0 }
+  p { color: var(--quiet); max-width: 68ch; margin: 6px 0 20px }
+  a { color: inherit }
+  nav { display: flex; flex-wrap: wrap; gap: 6px; margin: 20px 0 }
+  button { font: inherit; color: inherit; background: none; border: 1px solid var(--rule); border-radius: 99px; padding: 4px 14px; cursor: pointer }
+  button[aria-pressed=true] { background: var(--ink); color: var(--page); border-color: var(--ink) }
+  h2 { font-size: 16px; margin: 28px 0 10px }
+  .cards { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)) }
+  figure { margin: 0; background: var(--surface); border: 1px solid var(--rule); border-radius: 12px; padding: 14px 16px 10px }
+  figcaption { color: var(--quiet); font-size: 13px }
+  .value { font-size: 24px; font-weight: 600; font-variant-numeric: tabular-nums }
+  .value small { font-size: 13px; font-weight: 400; color: var(--quiet) }
+  svg { display: block; width: 100%; height: 64px; overflow: visible; touch-action: pan-y }
+  .plot { stroke: var(--line); stroke-width: 2; fill: none; stroke-linejoin: round; vector-effect: non-scaling-stroke }
+  .base { stroke: var(--rule); vector-effect: non-scaling-stroke }
+  .dot { position: absolute; width: 10px; height: 10px; margin: -5px; border-radius: 50%; background: var(--line); border: 2px solid var(--surface); pointer-events: none }
+  .area { position: relative; margin: 6px 5px 4px }
+  .read { min-height: 20px; font-size: 12px; color: var(--quiet); font-variant-numeric: tabular-nums }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums }
+  td, th { text-align: left; padding: 6px 10px 6px 0; border-bottom: 1px solid var(--rule) }
+  td:last-child, th:last-child { text-align: right }
+  summary { cursor: pointer; margin-top: 32px }
+</style>
+</head>
+<body>
+<main>
+  <h1>GPUI-3D benchmarks</h1>
+  <p>Milliseconds, lower is better, one point per commit on main. These machines have no GPU and draw in software: read each line against its own past, not against another system or your own graphics card.</p>
+  <nav id="systems" aria-label="System"></nav>
+  <div id="charts"></div>
+  <details><summary>Latest results as a table</summary><table><thead><tr><th>System</th><th>API</th><th>Measure</th><th>ms</th></tr></thead><tbody id="rows"></tbody></table></details>
+</main>
+<script>
+const make = (tag, props = {}, ...children) => {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children);
+  return node;
+};
+const number = value => value >= 10 ? value.toFixed(1) : value.toFixed(2);
+
+/** One measure over the commits: the latest value, its line, and a reading under the pointer. */
+function card(name, points) {
+  const last = points.at(-1);
+  const top = Math.max(...points.map(point => point.ms)) * 1.15 || 1;
+  const x = index => points.length < 2 ? 100 : index / (points.length - 1) * 100;
+  const y = ms => 64 - ms / top * 60;
+  const area = make("div", { className: "area" });
+  area.innerHTML = `<svg viewBox="0 0 100 64" preserveAspectRatio="none" role="img"><line class="base" x1="0" x2="100" y1="64" y2="64"/><polyline class="plot"/></svg><span class="dot"></span>`;
+  area.querySelector("svg").setAttribute("aria-label", `${name}: ${number(last.ms)} ms, ${points.length} commits`);
+  area.querySelector("polyline").setAttribute("points", points.map((point, index) => `${x(index)},${y(point.ms)}`).join(" "));
+  const dot = area.querySelector(".dot");
+  const read = make("div", { className: "read" });
+  const show = index => {
+    const point = points[index];
+    dot.style.left = `${x(index)}%`;
+    dot.style.top = `${y(point.ms)}px`;
+    read.textContent = `${point.date.slice(0, 10)}  ${point.commit.slice(0, 7)}  ${number(point.ms)} ms`;
+  };
+  show(points.length - 1);
+  area.onpointermove = event => {
+    const box = area.getBoundingClientRect();
+    const at = (event.clientX - box.left) / box.width * (points.length - 1);
+    show(Math.max(0, Math.min(points.length - 1, Math.round(at))));
+  };
+  area.onpointerleave = () => show(points.length - 1);
+  const value = make("div", { className: "value" }, number(last.ms), make("small", {}, " ms"));
+  return make("figure", {}, make("figcaption", {}, name), value, area, read);
+}
+
+function render(history, system) {
+  const apis = new Map();
+  for (const run of history) for (const result of run.results) {
+    const [on, api, measure] = result.name.split(" / ");
+    if (on !== system) continue;
+    const measures = apis.get(api) ?? apis.set(api, new Map()).get(api);
+    const points = measures.get(measure) ?? measures.set(measure, []).get(measure);
+    points.push({ ms: result.mean_ms, commit: run.commit, date: run.date });
+  }
+  charts.replaceChildren(...[...apis].flatMap(([api, measures]) => [
+    make("h2", {}, { vulkan: "Vulkan", dx12: "Direct3D 12", opengl: "OpenGL", metal: "Metal" }[api] ?? api),
+    make("div", { className: "cards" }, ...[...measures].map(([name, points]) => card(name, points))),
+  ]));
+  for (const button of systems.children) button.ariaPressed = button.textContent === system;
+}
+
+fetch("history.json").then(response => response.ok ? response.json() : []).catch(() => []).then(history => {
+  if (!history.length) return charts.replaceChildren(make("p", {}, "No results yet. They appear after the first run of the Benchmarks workflow on main."));
+  const names = [...new Set(history.flatMap(run => run.results.map(result => result.name.split(" / ")[0])))];
+  systems.replaceChildren(...names.map(name => make("button", { textContent: name, onclick: () => render(history, name) })));
+  rows.replaceChildren(...history.at(-1).results.map(result =>
+    make("tr", {}, ...[...result.name.split(" / "), number(result.mean_ms)].map(text => make("td", {}, text)))));
+  render(history, names[0]);
+});
+</script>
+</body>
+</html>

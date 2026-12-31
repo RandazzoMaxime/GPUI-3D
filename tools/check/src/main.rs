@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 type Result<T> = std::result::Result<T, String>;
 
+/// Fits the small screens of virtual machines.
+const SIZE: &str = "960x600";
 /// A software GPU on a busy runner takes its time.
 const PATIENCE: Duration = Duration::from_secs(90);
 /// After the first dump, for the fonts, the layout and the engine to settle.
@@ -53,6 +55,7 @@ fn shot(exe: &str, out: &Path) -> Result<String> {
     let mut app = Command::new(exe)
         .env("GPUI_FRAME_DUMP", out)
         .env("GPUI3D_TIME", "4")
+        .env("GPUI3D_SIZE", SIZE)
         .spawn()
         .map_err(|error| format!("{exe}: {error}"))?;
     let started = Instant::now();
@@ -126,6 +129,7 @@ fn difference(one: &image::RgbImage, two: &image::RgbImage) -> (u8, f64) {
 fn bench(exe: &str, name: &str, out: &Path) -> Result<String> {
     let run = Command::new(exe)
         .env("GPUI3D_BENCH", "6")
+        .env("GPUI3D_SIZE", SIZE)
         .stderr(Stdio::inherit())
         .output()
         .map_err(|error| format!("{exe}: {error}"))?;

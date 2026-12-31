@@ -86,7 +86,8 @@ pub fn run_gallery(title: &'static str, engines: Vec<Engine>, ui: Ui) {
             include_bytes!("../../vendor/wgpui/assets/fonts/ibm-plex-sans/IBMPlexSans-Bold.ttf").as_slice().into(),
         ];
         cx.text_system().add_fonts(fonts).expect("bundled fonts");
-        let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
+        let (width, height) = window_size();
+        let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions { title: Some(title.into()), ..Default::default() }),
@@ -97,6 +98,15 @@ pub fn run_gallery(title: &'static str, engines: Vec<Engine>, ui: Ui) {
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         cx.activate(true);
     });
+}
+
+/// `GPUI3D_SIZE=960x600`, to compare frames taken on different screens.
+fn window_size() -> (f32, f32) {
+    let parse = |size: String| {
+        let (width, height) = size.split_once('x')?;
+        Some((width.parse().ok()?, height.parse().ok()?))
+    };
+    std::env::var("GPUI3D_SIZE").ok().and_then(parse).unwrap_or((1280., 800.))
 }
 
 /// Whether `GPUI_3D_FEATURES` (comma-separated) names `feature`. Known: `glass`, panels
