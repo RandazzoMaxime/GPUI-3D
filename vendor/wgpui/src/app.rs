@@ -4,9 +4,10 @@ use std::{
     marker::PhantomData,
     mem,
     ops::{Deref, DerefMut},
+    panic::AssertUnwindSafe,
     path::{Path, PathBuf},
     rc::{Rc, Weak},
-    sync::{Arc, atomic::Ordering::SeqCst},
+    sync::Arc,
     time::Duration,
 };
 use crate::time_ext::Instant;
@@ -45,12 +46,13 @@ use crate::{
     Action, ActionBuildError, ActionRegistry, Any, AnyView, AnyWindowHandle, AppContext, Arena,
     ArenaBox, Asset, AssetSource, BackgroundExecutor, Bounds, ClipboardItem, Colors, CursorStyle,
     DispatchPhase, DisplayId, EventEmitter, FocusHandle, FocusMap, ForegroundExecutor, Global,
-    GlobalColors, InvalidationRequest, KeyBinding, KeyContext, Keymap, Keystroke, LayoutId, Menu,
+    GlobalColors, InvalidationRequest, KeyBinding, KeyBindingId, KeyContext, Keymap, Keystroke, LayoutId, Menu,
     MenuItem, OwnedMenu, PathPromptOptions, Pixels, Platform, PlatformDisplay, PlatformKeyboardLayout,
     PlatformKeyboardMapper, Point, Priority, PromptBuilder, PromptButton, PromptHandle,
-    PromptLevel, Render, RenderImage, RenderablePromptHandle, RendererBackend, Reservation, SharedString,
+    PromptLevel, Render, RenderImage, RenderablePromptHandle, Reservation, SharedString,
     SubscriberSet, Subscription, SvgRenderer, Task, TextSystem, Window, WindowAppearance,
     WindowHandle, WindowId, WindowInvalidator, current_platform, hash, init_app_menus,
+    platform::cross::render_context::WgpuOptions,
 };
 
 mod async_context;
@@ -61,6 +63,11 @@ mod test_context;
 
 /// The duration for which futures returned from [Context::on_app_quit] can run before the application fully quits.
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(100);
+
+type PathPromptHandlerFn =
+    fn(PathPromptOptions, Box<dyn FnOnce(Option<Vec<PathBuf>>)>, &mut App) -> Result<()>;
+struct PathPromptHandler(PathPromptHandlerFn);
+impl Global for PathPromptHandler {}
 
 /// Temporary(?) wrapper around [`RefCell<App>`] to help us debug any double borrows.
 /// Strongly consider removing after stabilization.
@@ -137,25 +144,23 @@ impl Application {
     /// Builds an app with the given asset source.
     #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
-        Self::build(RendererBackend::compiled_default())
+        Self::with_wgpu_options(WgpuOptions::default())
     }
 
     /// Build an app with custom WGPU options, including additional
     /// features to request when creating the GPU device.
-    #[cfg(feature = "wgpu")]
-    pub fn with_wgpu_options(options: crate::WgpuOptions) -> Self {
-        Self::with_renderer(RendererBackend::Wgpu(options))
+    pub fn with_wgpu_options(options: WgpuOptions) -> Self {
+        Self::with_wgpu_options_and_locale(options, None)
     }
 
-    /// GPUI-3D : build an app whose UI renders through the given backend.
-    pub fn with_renderer(backend: RendererBackend) -> Self {
-        Self::build(Some(backend))
+    /// Builds an app using the given locale for regional font fallbacks.
+    pub fn with_locale(locale: impl Into<String>) -> Self {
+        Self::with_wgpu_options_and_locale(WgpuOptions::default(), Some(locale.into()))
     }
 
-    fn build(backend: Option<RendererBackend>) -> Self {
-        #[cfg(any(test, feature = "test-support"))]
-        log::info!("GPUI was compiled in test mode");
-
+    /// Builds an app with custom WGPU options and a locale for regional font fallbacks.
+    /// If no locale is provided, the system locale is used.
+    pub fn with_wgpu_options_and_locale(options: WgpuOptions, locale: Option<String>) -> Self {
         let http_client = {
             #[cfg(not(target_family = "wasm"))]
             {
@@ -167,7 +172,7 @@ impl Application {
             }
         };
         Self(App::new_app(
-            current_platform(false, backend),
+            current_platform(false, options, locale),
             Arc::new(()),
             http_client,
         ))
@@ -188,10 +193,16 @@ impl Application {
             }
         };
         Self(App::new_app(
-            current_platform(true, None),
+            current_platform(true, WgpuOptions::default(), None),
             Arc::new(()),
             http_client,
         ))
+    }
+
+    /// Why this app has no GPU to draw with, when it has none: its windows would
+    /// not open. A host asks before [`Self::run`], to tell the person.
+    pub fn gpu_error(&self) -> Option<String> {
+        self.0.borrow().platform.gpu_error()
     }
 
     /// Assign
@@ -692,10 +703,16 @@ pub struct App {
 
     // below is plain data, the drop order is insignificant here
     pub(crate) pending_notifications: FxHashSet<EntityId>,
+    /// The views the draw in progress has reached.
+    pub(crate) views_in_draw: FxHashSet<EntityId>,
+    /// The views among [`Self::views_in_draw`] that were notified after it
+    /// reached them, while no window tracked them yet.
+    notified_in_first_draw: FxHashSet<EntityId>,
     pub(crate) pending_global_notifications: FxHashSet<TypeId>,
     pub(crate) restart_path: Option<PathBuf>,
     pub(crate) layout_id_buffer: Vec<LayoutId>, // We recycle this memory across layout requests.
     pub(crate) propagate_event: bool,
+    action_dispatch: Option<ActionDispatch>,
     pub(crate) prompt_builder: Option<PromptBuilder>,
     pub(crate) window_invalidators_by_entity:
         FxHashMap<EntityId, FxHashMap<WindowId, WindowInvalidator>>,
@@ -710,9 +727,6 @@ pub struct App {
 
     pub(crate) window_update_stack: Vec<WindowId>,
     pub(crate) mode: GpuiMode,
-    /// Whether the app was created by [`Application::new_inaccessible`]. No
-    /// accesskit APIs will be called when this flag is set.
-    pub(crate) accessibility_force_disabled: bool,
     flushing_effects: bool,
     pending_updates: usize,
     quit_mode: QuitMode,
@@ -768,13 +782,15 @@ impl App {
                 windows: SlotMap::with_key(),
                 window_update_stack: Vec::new(),
                 window_handles: FxHashMap::default(),
-                focus_handles: Arc::new(RwLock::new(SlotMap::with_key())),
+                focus_handles: Arc::new(FocusMap::default()),
                 keymap: Rc::new(RefCell::new(Keymap::default())),
                 keyboard_layout,
                 keyboard_mapper,
                 global_action_listeners: FxHashMap::default(),
                 pending_effects: VecDeque::new(),
                 pending_notifications: FxHashSet::default(),
+                views_in_draw: FxHashSet::default(),
+                notified_in_first_draw: FxHashSet::default(),
                 pending_global_notifications: FxHashSet::default(),
                 observers: SubscriberSet::new(),
                 tracked_entities: FxHashMap::default(),
@@ -792,6 +808,7 @@ impl App {
                 window_closed_observers: SubscriberSet::new(),
                 layout_id_buffer: Default::default(),
                 propagate_event: true,
+                action_dispatch: None,
                 prompt_builder: Some(PromptBuilder::Default),
                 #[cfg(any(feature = "inspector", debug_assertions))]
                 inspector_renderer: None,
@@ -799,7 +816,6 @@ impl App {
                 inspector_element_registry: InspectorElementRegistry::default(),
                 quit_mode: QuitMode::default(),
                 quitting: false,
-                accessibility_force_disabled: false,
 
                 #[cfg(any(test, feature = "test-support", debug_assertions))]
                 name: None,
@@ -942,6 +958,25 @@ impl App {
         result
     }
 
+    /// Run `work`, returning its panic instead of letting it unwind further.
+    ///
+    /// For building something the app can do without, such as an optional
+    /// panel. Entities and globals being updated inside `work` are put back,
+    /// possibly half changed, so later reads of them still work. The panic
+    /// hook still runs, so the panic is reported as usual.
+    pub fn catch_panic<R>(&mut self, work: impl FnOnce(&mut Self) -> R) -> std::thread::Result<R> {
+        let pending_updates = self.pending_updates;
+        let windows_updating = self.window_update_stack.len();
+        let flushing_effects = self.flushing_effects;
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| work(self)));
+        if result.is_err() {
+            self.pending_updates = pending_updates;
+            self.window_update_stack.truncate(windows_updating);
+            self.flushing_effects = flushing_effects;
+        }
+        result
+    }
+
     pub(crate) fn start_update(&mut self) {
         self.pending_updates += 1;
     }
@@ -996,16 +1031,31 @@ impl App {
         &mut self,
         callback: impl FnOnce(&mut App) -> R,
     ) -> (R, FxHashSet<EntityId>) {
+        self.detect_accessed_entities_with(true, callback)
+    }
+
+    /// [`Self::detect_accessed_entities`], optionally *not* reporting what the
+    /// callback read to the enclosing scope.
+    ///
+    /// An isolated view (`AnyView::isolated`) keeps its dependencies to itself, so
+    /// that notifying it does not invalidate the cached views above it.
+    pub(crate) fn detect_accessed_entities_with<R>(
+        &mut self,
+        merge_into_enclosing: bool,
+        callback: impl FnOnce(&mut App) -> R,
+    ) -> (R, FxHashSet<EntityId>) {
         let displaced = mem::take(self.entities.accessed_entities.get_mut().deref_mut());
         let result = callback(self);
         let accessed_in_callback = mem::replace(
             self.entities.accessed_entities.get_mut().deref_mut(),
             displaced,
         );
-        self.entities
+        if merge_into_enclosing {
+            self.entities
             .accessed_entities
             .get_mut()
             .extend(accessed_in_callback.iter().copied());
+        }
         (result, accessed_in_callback)
     }
 
@@ -1017,6 +1067,27 @@ impl App {
     ) {
         let mut tracked_entities =
             std::mem::take(self.tracked_entities.entry(window_handle.id).or_default());
+        for entity in entities {
+            self.current_window_by_entity
+                .insert(*entity, window_handle.id);
+        }
+        // A view shown for the first time was not tracked while this draw ran, so a
+        // notify from inside it reached its observers but no window. One notified
+        // before the draw reached it (while it was set up) was drawn as it now is.
+        self.views_in_draw.clear();
+        let mut notified = mem::take(&mut self.notified_in_first_draw);
+        notified.retain(|view| entities.contains(view) && !tracked_entities.contains(view));
+        if invalidator.may_follow_first_draw(!notified.is_empty()) {
+            for view in notified {
+                invalidator.invalidate(InvalidationRequest::entity(view), self);
+            }
+        }
+        // Most frames access what the last one did.
+        if tracked_entities == *entities {
+            self.tracked_entities
+                .insert(window_handle.id, tracked_entities);
+            return;
+        }
         for entity in tracked_entities.iter() {
             self.window_invalidators_by_entity
                 .entry(*entity)
@@ -1029,8 +1100,6 @@ impl App {
                 .entry(*entity)
                 .or_default()
                 .insert(window_handle.id, invalidator.clone());
-            self.current_window_by_entity
-                .insert(*entity, window_handle.id);
         }
         tracked_entities.clear();
         tracked_entities.extend(entities.iter().copied());
@@ -1229,9 +1298,18 @@ impl App {
         self.platform.write_to_clipboard(item)
     }
 
-    /// Reads data from the platform clipboard.
+    /// Reads standard content from the platform clipboard.
+    /// Use [`Self::read_from_clipboard_with_formats`] to request custom representations.
     pub fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        self.platform.read_from_clipboard()
+        self.read_from_clipboard_with_formats(&[])
+    }
+
+    /// Reads standard clipboard content and the requested application-defined formats.
+    pub fn read_from_clipboard_with_formats(
+        &self,
+        formats: &[crate::ClipboardFormat],
+    ) -> Option<ClipboardItem> {
+        self.platform.read_from_clipboard(formats)
     }
 
     /// Writes credentials to the platform keychain.
@@ -1288,15 +1366,52 @@ impl App {
         self.platform.path_for_auxiliary_executable(name)
     }
 
-    /// Displays a platform modal for selecting paths.
+    /// Installs the application's path picker for existing-path prompts.
+    pub fn set_path_prompt_handler(
+        &mut self,
+        handler: fn(
+            PathPromptOptions,
+            Box<dyn FnOnce(Option<Vec<PathBuf>>)>,
+            &mut App,
+        ) -> Result<()>,
+    ) {
+        self.set_global(PathPromptHandler(handler));
+    }
+
+    /// Displays a picker for selecting paths.
     ///
     /// When one or more paths are selected, they'll be relayed asynchronously via the returned oneshot channel.
     /// If cancelled, a `None` will be relayed instead.
-    /// May return an error on Linux if the file picker couldn't be opened.
+    /// May return an error if the file picker couldn't be opened.
     pub fn prompt_for_paths(
         &self,
         options: PathPromptOptions,
     ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
+        if let Some(handler) = self.try_global::<PathPromptHandler>().map(|handler| handler.0) {
+            let (send, receive) = oneshot::channel();
+            self.spawn(async move |cx| {
+                let sender = Rc::new(RefCell::new(Some(send)));
+                let completion = sender.clone();
+                let result = cx.update(|cx| {
+                    handler(
+                        options,
+                        Box::new(move |paths| {
+                            if let Some(send) = completion.borrow_mut().take() {
+                                let _ = send.send(Ok(paths));
+                            }
+                        }),
+                        cx,
+                    )
+                });
+                if let Err(error) = result
+                    && let Some(send) = sender.borrow_mut().take()
+                {
+                    let _ = send.send(Err(error));
+                }
+            })
+            .detach();
+            return receive;
+        }
         self.platform.prompt_for_paths(options)
     }
 
@@ -1387,11 +1502,28 @@ impl App {
     /// such as notifying observers, emitting events, etc. Effects can themselves
     /// cause effects, so we continue looping until all effects are processed.
     fn flush_effects(&mut self) {
-        let _t = crate::render_stats::scope("app: flush_effects");
+        wgpui_scope!("wgpui: App::flush_effects");
+        let _ui_work = crate::ui_work::enter(crate::ui_work::UiWork::Stage(
+            "effects (observers, subscriptions, notifications)",
+        ));
         loop {
-            self.release_dropped_entities();
-            self.release_dropped_focus_handles();
+            {
+                wgpui_scope!("wgpui: release_dropped_entities + focus handles");
+                self.release_dropped_entities();
+                self.release_dropped_focus_handles();
+            }
             if let Some(effect) = self.pending_effects.pop_front() {
+                // Effects are numerous and individually tiny: time each with one
+                // clock read and surface only the slow ones, by kind.
+                let effect_kind = match &effect {
+                    Effect::Notify { .. } => "notify (observers)",
+                    Effect::Emit { .. } => "emit (event listeners)",
+                    Effect::RefreshWindows => "refresh windows",
+                    Effect::NotifyGlobalObservers { .. } => "global observers",
+                    Effect::Defer { .. } => "deferred callback",
+                    Effect::EntityCreated { .. } => "entity created",
+                };
+                let effect_timer = crate::render_stats::external_timer();
                 match effect {
                     Effect::Notify { emitter } => {
                         self.apply_notify_effect(emitter);
@@ -1422,19 +1554,29 @@ impl App {
                         self.apply_entity_created_effect(entity, tid, window);
                     }
                 }
+                crate::render_stats::external_record_if_slow(
+                    effect_timer,
+                    std::time::Duration::from_micros(100),
+                    || format!("wgpui: slow effect: {effect_kind}"),
+                );
             } else {
+                // A test platform never asks for frames, so a test's dirty windows are drawn here. An
+                // application's must not be: drawing without presenting leaves the window clean, and
+                // the platform's next frame then shows nothing new.
                 #[cfg(any(test, feature = "test-support"))]
-                for window in self
-                    .windows
-                    .values()
-                    .filter_map(|window| {
-                        let window = window.as_deref()?;
-                        window.invalidator.is_dirty().then_some(window.handle)
-                    })
-                    .collect::<Vec<_>>()
-                {
-                    self.update_window(window, |_, window, cx| window.draw(cx).clear())
-                        .unwrap();
+                if self.background_executor.dispatcher.as_test().is_some() {
+                    for window in self
+                        .windows
+                        .values()
+                        .filter_map(|window| {
+                            let window = window.as_deref()?;
+                            window.invalidator.is_dirty().then_some(window.handle)
+                        })
+                        .collect::<Vec<_>>()
+                    {
+                        self.update_window(window, |_, window, cx| window.draw(cx).clear())
+                            .unwrap();
+                    }
                 }
 
                 if self.pending_effects.is_empty() {
@@ -1469,33 +1611,32 @@ impl App {
 
     /// Repeatedly called during `flush_effects` to handle a focused handle being dropped.
     fn release_dropped_focus_handles(&mut self) {
-        self.focus_handles
-            .clone()
-            .write()
-            .retain(|handle_id, focus| {
-                if focus.ref_count.load(SeqCst) == 0 {
-                    for window_handle in self.windows() {
-                        window_handle
-                            .update(self, |_, window, _| {
-                                if window.focus == Some(handle_id) {
-                                    window.blur();
-                                }
-                            })
-                            .unwrap();
-                    }
-                    false
-                } else {
-                    true
-                }
-            });
+        for released in self.focus_handles.clone().take_released() {
+            for window_handle in self.windows() {
+                window_handle
+                    .update(self, |_, window, _| {
+                        if window.focus == Some(released) {
+                            window.blur();
+                        }
+                    })
+                    .log_err();
+            }
+        }
     }
 
     fn apply_notify_effect(&mut self, emitter: EntityId) {
         self.pending_notifications.remove(&emitter);
 
-        self.observers
-            .clone()
-            .retain(&emitter, |handler| handler(self));
+        self.observers.clone().retain(&emitter, |handler| {
+            let t = crate::render_stats::external_timer();
+            let keep = handler(self);
+            crate::render_stats::external_record_if_slow(
+                t,
+                std::time::Duration::from_micros(100),
+                || format!("wgpui: slow observer callback (entity {emitter:?})"),
+            );
+            keep
+        });
     }
 
     fn apply_emit_effect(&mut self, emitter: EntityId, event_type: TypeId, event: &dyn Any) {
@@ -1503,7 +1644,14 @@ impl App {
             .clone()
             .retain(&emitter, |(stored_type, handler)| {
                 if *stored_type == event_type {
-                    handler(event, self)
+                    let t = crate::render_stats::external_timer();
+                    let keep = handler(event, self);
+                    crate::render_stats::external_record_if_slow(
+                        t,
+                        std::time::Duration::from_micros(100),
+                        || format!("wgpui: slow event listener (emitter {emitter:?})"),
+                    );
+                    keep
                 } else {
                     true
                 }
@@ -1511,6 +1659,7 @@ impl App {
     }
 
     fn apply_refresh_effect(&mut self) {
+        wgpui_scope!("wgpui: apply_refresh_effect (refresh all windows)");
         for window in self.windows.values_mut() {
             if let Some(window) = window.as_deref_mut() {
                 window.refresh();
@@ -1520,9 +1669,16 @@ impl App {
 
     fn apply_notify_global_observers_effect(&mut self, type_id: TypeId) {
         self.pending_global_notifications.remove(&type_id);
-        self.global_observers
-            .clone()
-            .retain(&type_id, |observer| observer(self));
+        self.global_observers.clone().retain(&type_id, |observer| {
+            let t = crate::render_stats::external_timer();
+            let keep = observer(self);
+            crate::render_stats::external_record_if_slow(
+                t,
+                std::time::Duration::from_micros(100),
+                || format!("wgpui: slow global observer ({type_id:?})"),
+            );
+            keep
+        });
     }
 
     fn apply_defer_effect(&mut self, callback: Box<dyn FnOnce(&mut Self) + 'static>) {
@@ -1587,7 +1743,11 @@ impl App {
             let root_view = window.root.clone().unwrap();
 
             cx.window_update_stack.push(window.handle.id);
-            let result = update(root_view, &mut window, cx);
+            // The window is off the list while it updates; a caught panic
+            // further out must not lose it.
+            let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                update(root_view, &mut window, cx)
+            }));
             fn trail(id: WindowId, window: Box<Window>, cx: &mut App) -> Option<()> {
                 cx.window_update_stack.pop();
 
@@ -1634,6 +1794,7 @@ impl App {
 
             Some(result)
         })
+        .map(|result| result.unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
         .context("window not found")
     }
 
@@ -1731,21 +1892,10 @@ impl App {
     /// points [`crate::window::with_element_arena`] at for the duration of
     /// a draw.
     ///
-    /// Exposed so a DLL-loaded plugin can enter the *same* scope the host
-    /// already established for this draw, using the `&mut App` it's handed
-    /// across the FFI boundary: `ElementArenaScope::enter(cx.element_arena())`.
-    /// Without this, plugin-compiled code calling `div()`/`AnyElement::new`
-    /// checks its own, separately-linked copy of the
-    /// `CURRENT_ELEMENT_ARENA` thread-local — which the host's
-    /// `ElementArenaScope::enter` call (itself host-compiled) can only ever
-    /// set on the host's own copy — so plugin element construction silently
-    /// falls back to the private per-DLL `ELEMENT_ARENA` thread-local, which
-    /// nothing outside that DLL ever resets. Every element built by plugin
-    /// code then permanently occupies a freshly grown 1 MiB arena chunk for
-    /// the rest of the process's life: a real, unbounded memory leak that
-    /// scales with elements-constructed-per-frame, confirmed via per-callsite
-    /// allocation tracking (see the `plugin-leak-demo` repro, and
-    /// Pulsar-Native issue #261).
+    /// The active arena is recorded in the process-wide shared runtime, so
+    /// plugin DLLs (which link their own copy of this crate) see the scope the
+    /// host entered in `Window::draw` without entering one themselves. See
+    /// [`crate::shared_runtime`].
     pub fn element_arena(&self) -> &RefCell<Arena> {
         &self.element_arena
     }
@@ -2197,7 +2347,49 @@ impl App {
         }
     }
 
+    /// Return the origin of the action currently being dispatched.
+    /// Direct action dispatch is independent even when called from a keyboard action.
+    pub fn action_origin(&self) -> ActionOrigin {
+        self.action_dispatch
+            .map_or(ActionOrigin::Programmatic, |dispatch| dispatch.origin)
+    }
+
+    /// Return the opt-in identity of the matching binding during keyboard action dispatch.
+    /// Direct dispatches and keyboard actions from unidentified bindings return `None`.
+    pub fn key_binding_id(&self) -> Option<KeyBindingId> {
+        self.action_dispatch.and_then(|dispatch| dispatch.binding_id)
+    }
+
+    pub(crate) fn is_dispatching_action(&self) -> bool {
+        self.action_dispatch.is_some()
+    }
+
+    pub(crate) fn with_action_dispatch(
+        &mut self,
+        origin: ActionOrigin,
+        binding_id: Option<KeyBindingId>,
+        dispatch: impl FnOnce(&mut Self),
+    ) -> bool {
+        let previous_dispatch = self
+            .action_dispatch
+            .replace(ActionDispatch { origin, binding_id });
+        let previous_propagation = self.propagate_event;
+        dispatch(self);
+        let propagate = self.propagate_event;
+        self.action_dispatch = previous_dispatch;
+        if previous_dispatch.is_some() {
+            self.propagate_event = previous_propagation;
+        }
+        propagate
+    }
+
     fn dispatch_global_action(&mut self, action: &dyn Action) {
+        self.with_action_dispatch(ActionOrigin::Programmatic, None, |cx| {
+            cx.dispatch_global_action_inner(action);
+        });
+    }
+
+    fn dispatch_global_action_inner(&mut self, action: &dyn Action) {
         self.propagate_event = true;
 
         if let Some(mut global_listeners) = self
@@ -2242,11 +2434,6 @@ impl App {
             self.global_action_listeners
                 .insert(action.as_any().type_id(), global_listeners);
         }
-    }
-
-    /// Prêts mutables cumulés sur une entité : inchangé ⇒ son contenu n'a pas pu changer.
-    pub fn entity_mutation_count(&self, entity_id: EntityId) -> u64 {
-        self.entities.mutation_count(entity_id)
     }
 
     /// Is there currently something being dragged?
@@ -2390,6 +2577,9 @@ impl App {
             // than logged. A rising count while the UI looks stale means
             // tracking, not invalidation, is what is broken.
             crate::render_stats::count("notify: no window tracking entity");
+            if self.views_in_draw.contains(&entity_id) {
+                self.notified_in_first_draw.insert(entity_id);
+            }
             if self.pending_notifications.insert(entity_id) {
                 self.pending_effects
                     .push_back(Effect::Notify { emitter: entity_id });
@@ -2500,12 +2690,14 @@ impl AppContext for App {
     ) -> R {
         self.update(|cx| {
             let mut entity = cx.entities.lease(handle);
-            let result = update(
-                &mut entity,
-                &mut Context::new_context(cx, handle.downgrade()),
-            );
+            let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                update(
+                    &mut entity,
+                    &mut Context::new_context(cx, handle.downgrade()),
+                )
+            }));
             cx.entities.end_lease(entity);
-            result
+            result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
         })
     }
 
@@ -2683,11 +2875,32 @@ pub struct AnyTooltip {
     pub check_visible_and_update: Rc<dyn Fn(Bounds<Pixels>, &mut Window, &mut App) -> bool>,
 }
 
+/// The source of an action invocation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ActionOrigin {
+    /// A direct call to an action dispatch API.
+    Programmatic,
+    /// An action matched by a key binding.
+    Keyboard {
+        /// Whether the stroke that completed the binding was a held-key repeat.
+        is_held: bool,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct ActionDispatch {
+    origin: ActionOrigin,
+    binding_id: Option<KeyBindingId>,
+}
+
 /// A keystroke event, and potentially the associated action
 #[derive(Debug)]
 pub struct KeystrokeEvent {
     /// The keystroke that occurred
     pub keystroke: Keystroke,
+
+    /// Whether this stroke was a held-key repeat.
+    pub is_held: bool,
 
     /// The action that was resolved for the keystroke, if any
     pub action: Option<Box<dyn Action>>,
@@ -2782,7 +2995,49 @@ impl<'a, T> Drop for GpuiBorrow<'a, T> {
 mod test {
     use std::{cell::RefCell, rc::Rc};
 
-    use crate::{AppContext, TestAppContext};
+    use crate::{AppContext, BorrowAppContext, Global, TestAppContext};
+
+    #[test]
+    fn a_caught_panic_leaves_the_app_usable() {
+        struct Count(u32);
+        impl Global for Count {}
+
+        let cx = TestAppContext::single();
+        let state = cx.update(|cx| {
+            cx.set_global(Count(1));
+            cx.new(|_| 1u32)
+        });
+        let observed = Rc::new(RefCell::new(0));
+        cx.update(|cx| {
+            let observed = observed.clone();
+            cx.observe(&state, move |_, _| *observed.borrow_mut() += 1)
+                .detach();
+        });
+
+        cx.update(|cx| {
+            let result = cx.catch_panic(|cx| {
+                cx.new(|cx| {
+                    cx.update_global::<Count, _>(|_, cx| {
+                        state.update(cx, |value, _| {
+                            *value = 2;
+                            panic!("a panel that cannot be built");
+                        })
+                    })
+                })
+            });
+            assert!(result.map(|_: crate::Entity<()>| ()).is_err());
+        });
+
+        // The entity and the global were put back, and effects still flush.
+        cx.update(|cx| {
+            state.update(cx, |value, cx| {
+                assert_eq!(*value, 2);
+                cx.notify();
+            });
+            assert_eq!(cx.global::<Count>().0, 1);
+        });
+        assert_eq!(*observed.borrow(), 1);
+    }
 
     #[test]
     fn test_gpui_borrow() {

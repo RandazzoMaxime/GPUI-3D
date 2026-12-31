@@ -19,6 +19,17 @@
 //! `.overflow_scroll()` div under its own buffered keyed layer skips its
 //! whole child prepaint on shift frames.
 //!
+//! **Custom elements.** Anything that draws scrolled content can use the same
+//! protocol as the built-in lists: put the element inside a div with
+//! `.layer_keyed(<what the content depends on, excluding scroll>)` followed by
+//! `.layer_with_policy(LayerPolicy { overdraw_margin, .. })`, fill that div,
+//! and from `prepaint` call [`prepare_scroll_buffer`] with the element's
+//! bounds and current scroll. On [`ScrollBufferFrame::Skip`] do nothing (the
+//! layer composites its texture shifted); on [`ScrollBufferFrame::Buffer`]
+//! draw `bounds` inflated by the margin under [`with_buffer_mask`] (called
+//! with the element's own bounds as the current content mask; see its docs); on
+//! [`ScrollBufferFrame::Viewport`] draw the visible part only.
+//!
 //! **This only bounds the cost of a *shift* frame, not a *refill* frame, and
 //! the difference matters a great deal for plain (non-virtualized) divs.**
 //! `ScrollBufferFrame::Buffer`/`Viewport` say "lay out the buffer range," but
@@ -39,9 +50,9 @@
 
 use crate::{LayerKey, Pixels, Point, Size, point, px};
 
-/// What a list's `prepaint` should do this frame.
+/// What a buffered element's `prepaint` should do this frame.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum ScrollBufferFrame {
+pub enum ScrollBufferFrame {
     /// The enclosing layer composites from its texture, shifted by the
     /// content offset already recorded on the layer: skip per-item layout
     /// entirely. Hitboxes and the scroll listener stay alive through the
@@ -50,7 +61,10 @@ pub(crate) enum ScrollBufferFrame {
     /// Lay out items across the full buffer range (`viewport + 2 × margin`)
     /// and paint them under the buffer's content mask. The layer's texture
     /// is being (re)rendered this frame.
-    Buffer { margin: Size<Pixels> },
+    Buffer {
+        /// How far past the viewport, on each side, to draw.
+        margin: Size<Pixels>,
+    },
     /// No usable buffer this frame; lay out the viewport range as before.
     Viewport,
 }
@@ -61,14 +75,20 @@ pub(crate) enum ScrollBufferFrame {
 /// Must be called from `prepaint`, inside the layer's hitbox scope, after the
 /// scroll offset is final: the prediction it makes about the layer's paint
 /// reads the same frame state the paint-time decision will.
-pub(crate) fn prepare_scroll_buffer(
+pub fn prepare_scroll_buffer(
     window: &mut crate::Window,
+    viewport: crate::Bounds<Pixels>,
     scroll: Point<Pixels>,
 ) -> ScrollBufferFrame {
-        let Some(buffer) = window.prepaint_layer_buffer() else {
+    let Some(buffer) = window.prepaint_layer_buffer() else {
         return ScrollBufferFrame::Viewport;
     };
     let key: LayerKey = buffer.key;
+    // Only the viewport covering this layer can shift its texture. A nested
+    // list must not replace the ancestor's anchor or skip its own prepaint.
+    if viewport != buffer.bounds {
+        return ScrollBufferFrame::Viewport;
+    }
 
     // A refill re-renders the texture re-centred on the current scroll: the
     // content offset resets and the anchor moves with it.
@@ -125,13 +145,36 @@ pub(crate) fn prepare_scroll_buffer(
     }
 }
 
-/// The item range covering content-space `from..to`, via the same
-/// partition-point lookup the list uses for its viewport range.
-pub(crate) fn inflate_for_buffer(
+/// The bounds a [`ScrollBufferFrame::Buffer`] frame draws into: `bounds`
+/// grown by `margin` on every side.
+pub fn inflate_for_buffer(
     bounds: crate::Bounds<Pixels>,
     margin: Size<Pixels>,
 ) -> crate::Bounds<Pixels> {
     crate::layer::inflate_bounds(bounds, margin)
+}
+
+/// Record the full buffer in both prepaint and paint. The texture composite
+/// clips it back to the viewport; the non-rasterized path must keep its mask.
+///
+/// `mask` (the buffer: the viewport grown by the margin) *replaces* the
+/// current content mask for recording, while what is shown on screen this
+/// frame stays clipped to the content mask in force when this is called.
+/// So call it with the element's own viewport as the current mask — inside
+/// its overflow clip, or after `window.with_content_mask(Some(bounds))` — and
+/// do **not** widen the mask first: a widened current mask becomes the
+/// on-screen clip and the margin rows draw outside the element.
+pub fn with_buffer_mask<R>(
+    window: &mut crate::Window,
+    mask: Option<crate::ContentMask<Pixels>>,
+    f: impl FnOnce(&mut crate::Window) -> R,
+) -> R {
+    if mask.is_some() && crate::layer::rasterization_enabled() && crate::scene_pack::slabs_enabled()
+    {
+        window.with_content_mask_unclamped(mask, f)
+    } else {
+        f(window)
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -192,7 +235,11 @@ impl ContainmentWindow {
     /// `viewport_height` and `margin_height` both come from the enclosing
     /// layer/scroll state exactly as the shift-frame protocol above already
     /// uses them.
-    pub(crate) fn new(scroll_offset_y: Pixels, viewport_height: Pixels, margin_height: Pixels) -> Self {
+    pub(crate) fn new(
+        scroll_offset_y: Pixels,
+        viewport_height: Pixels,
+        margin_height: Pixels,
+    ) -> Self {
         Self {
             window_top: -scroll_offset_y - margin_height,
             window_bottom: -scroll_offset_y + viewport_height + margin_height,

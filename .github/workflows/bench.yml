@@ -1,0 +1,95 @@
+# Measures every API after each change on main, and publishes docs/dashboard with the
+# history. Turn it on once: Settings > Pages > Source: GitHub Actions.
+#
+# Hosted runners draw in software, so a number means something next to the ones before it,
+# not next to a real GPU. The `gpu` job of ci.yml measures real hardware.
+name: Benchmarks
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, system: Linux, apis: vulkan }
+          - { os: windows-2022, system: Windows, apis: dx12 opengl vulkan }
+          - { os: macos-15, system: macOS, apis: metal }
+    runs-on: ${{ matrix.os }}
+    env:
+      GPUI_D3D12_WARP: "1"
+      GPUI3D_REQUIRE_GPU: "1"
+    defaults:
+      run: { shell: bash }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - if: runner.os == 'Linux'
+        uses: ./.github/actions/linux
+      - if: runner.os == 'Windows'
+        uses: ./.github/actions/mesa
+      - name: cargo bench, one API at a time
+        run: |
+          for api in ${{ matrix.apis }}; do
+            cargo bench -p gpui3d-native-gpu --bench gpu --features $api --locked | tee api.txt
+            # "frame, 1000 draws" becomes "Linux / vulkan / frame, 1000 draws".
+            grep '^{' api.txt | sed "s|\"name\":\"|&${{ matrix.system }} / $api / |" >> results.jsonl
+          done
+      - name: Whole frames, native and wgpu
+        run: |
+          screen=$([ "$RUNNER_OS" = Linux ] && echo "xvfb-run -a" || true)
+          cargo build --release --locked -p gpui3d-check
+          for api in ${{ matrix.apis }}; do
+            cargo build --release --locked -p gpui-$api
+            $screen target/release/gpui3d-check bench target/release/gpui-$api "${{ matrix.system }} / $api / window, native" results.jsonl
+          done
+          cargo build --release --locked -p gpui-wgpu
+          for api in ${{ matrix.apis }}; do
+            # wgpu has no OpenGL path on Windows without ANGLE.
+            [ $api = opengl ] && continue
+            WGPU_BACKEND=$api $screen target/release/gpui3d-check bench target/release/gpui-wgpu "${{ matrix.system }} / $api / window, wgpu" results.jsonl
+          done
+      - uses: actions/upload-artifact@v4
+        with: { name: "bench-${{ matrix.system }}", path: results.jsonl }
+
+  publish:
+    needs: measure
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { pattern: bench-*, path: new }
+      - name: Add this run to the published history
+        env:
+          PAGE: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
+        run: |
+          curl -fsSL "$PAGE/history.json" -o old.json || echo '[]' > old.json
+          cat new/*/results.jsonl | jq -s --arg commit "$GITHUB_SHA" --arg date "$(date -u +%FT%TZ)" \
+            '{commit: $commit, date: $date, results: .}' > run.json
+          # A year of daily commits, no more.
+          jq -s '(.[0] + [.[1]])[-365:]' old.json run.json > docs/dashboard/history.json
+      - uses: actions/upload-pages-artifact@v3
+        with: { path: docs/dashboard }
+      - id: deploy
+        uses: actions/deploy-pages@v4

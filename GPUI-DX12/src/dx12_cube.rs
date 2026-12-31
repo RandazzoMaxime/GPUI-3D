@@ -7,7 +7,9 @@
 
 use std::mem::ManuallyDrop;
 
-use gpui3d_shell::{CLEAR_COLOR, CUBE_INDICES, CUBE_VERTICES, NativeBackBuffer, NativeDevice, NativeTexture, Renderer, Scene, Surface};
+use gpui3d_shell::{
+    CLEAR_COLOR, CUBE_INDICES, CUBE_VERTICES, NativeBackBuffer, NativeDevice, NativeTexture, Renderer, Scene, Surface,
+};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
@@ -20,8 +22,9 @@ const COLOR_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
 const DEPTH_FORMAT: DXGI_FORMAT = DXGI_FORMAT_D32_FLOAT;
 const FRAMES_IN_FLIGHT: usize = 2;
 /// Contrat du fork : le tampon arrive et repart dans l'état « échantillonné ».
-const SAMPLED: D3D12_RESOURCE_STATES =
-    D3D12_RESOURCE_STATES(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0);
+const SAMPLED: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
+    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0,
+);
 
 pub struct Dx12Cube {
     device: ID3D12Device,
@@ -51,7 +54,7 @@ struct Frame {
 impl Renderer for Dx12Cube {
     fn new(surface: &Surface) -> Self {
         let Some(NativeDevice::Dx12 { device, queue }) = surface.native_device() else {
-            panic!("GPUI ne tourne pas sur D3D12");
+            panic!("GPUI drew with something else: build this variant alone (cargo run -p gpui-dx12)");
         };
         // Pointeurs empruntés à GPUI : `clone` = AddRef.
         let device = unsafe { ID3D12Device::from_raw_borrowed(&device) }.expect("ID3D12Device").clone();
@@ -138,8 +141,17 @@ impl Renderer for Dx12Cube {
             list.ClearRenderTargetView(rtv, &[r, g, b, a], None);
             list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0, 0, None);
             list.OMSetRenderTargets(1, Some(&rtv), false, Some(&dsv));
-            list.RSSetViewports(&[D3D12_VIEWPORT { Width: w as f32, Height: h as f32, MaxDepth: 1.0, ..Default::default() }]);
-            list.RSSetScissorRects(&[windows::Win32::Foundation::RECT { right: w as i32, bottom: h as i32, ..Default::default() }]);
+            list.RSSetViewports(&[D3D12_VIEWPORT {
+                Width: w as f32,
+                Height: h as f32,
+                MaxDepth: 1.0,
+                ..Default::default()
+            }]);
+            list.RSSetScissorRects(&[windows::Win32::Foundation::RECT {
+                right: w as i32,
+                bottom: h as i32,
+                ..Default::default()
+            }]);
             list.SetGraphicsRootSignature(&self.root);
             let mvp = scene.mvp(w, h);
             list.SetGraphicsRoot32BitConstants(0, 16, mvp.as_ptr().cast(), 0);
@@ -180,7 +192,11 @@ impl Drop for Dx12Cube {
 }
 
 /// Barrière de transition sur une ressource empruntée (pas d'AddRef, pas de Release).
-fn transition(resource: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) -> D3D12_RESOURCE_BARRIER {
+fn transition(
+    resource: &ID3D12Resource,
+    before: D3D12_RESOURCE_STATES,
+    after: D3D12_RESOURCE_STATES,
+) -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -210,7 +226,14 @@ fn upload_buffer(device: &ID3D12Device, bytes: &[u8]) -> ID3D12Resource {
     let mut buffer: Option<ID3D12Resource> = None;
     unsafe {
         device
-            .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut buffer)
+            .CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut buffer,
+            )
             .expect("tampon upload");
         let buffer = buffer.expect("tampon upload");
         let mut ptr = std::ptr::null_mut();
@@ -241,7 +264,14 @@ fn create_depth(device: &ID3D12Device, heap: &ID3D12DescriptorHeap, w: u32, h: u
     let mut depth: Option<ID3D12Resource> = None;
     unsafe {
         device
-            .CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_DEPTH_WRITE, Some(&clear), &mut depth)
+            .CreateCommittedResource(
+                &props,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                Some(&clear),
+                &mut depth,
+            )
             .expect("profondeur");
         let depth = depth.expect("profondeur");
         device.CreateDepthStencilView(&depth, None, heap.GetCPUDescriptorHandleForHeapStart());
@@ -310,7 +340,10 @@ fn create_pipeline(device: &ID3D12Device, root: &ID3D12RootSignature) -> ID3D12P
             DepthFunc: D3D12_COMPARISON_FUNC_LESS,
             ..Default::default()
         },
-        InputLayout: D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: elements.as_ptr(), NumElements: elements.len() as u32 },
+        InputLayout: D3D12_INPUT_LAYOUT_DESC {
+            pInputElementDescs: elements.as_ptr(),
+            NumElements: elements.len() as u32,
+        },
         PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
         NumRenderTargets: 1,
         RTVFormats: rtv_formats,

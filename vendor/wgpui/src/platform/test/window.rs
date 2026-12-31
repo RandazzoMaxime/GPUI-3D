@@ -7,10 +7,13 @@ use crate::{
 use collections::HashMap;
 use parking_lot::Mutex;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+use std::time::Duration;
 use std::{
     rc::{Rc, Weak},
     sync::{self, Arc},
 };
+
+use crate::platform::cross::render_context::WgpuContext;
 
 pub(crate) struct TestWindowState {
     pub(crate) bounds: Bounds<Pixels>,
@@ -28,8 +31,13 @@ pub(crate) struct TestWindowState {
     hover_status_change_callback: Option<Box<dyn FnMut(bool)>>,
     resize_callback: Option<Box<dyn FnMut(Size<Pixels>, f32)>>,
     moved_callback: Option<Box<dyn FnMut()>>,
+    frame_wanted_callback: Option<Box<dyn FnMut() -> bool>>,
+    watch_for_changes_callback: Option<Box<dyn FnMut(bool) -> Option<Duration>>>,
     input_handler: Option<PlatformInputHandler>,
     is_fullscreen: bool,
+    /// The GPU device `create_wgpu_surface` makes surfaces on, once a test
+    /// gives the window one (`Window::use_test_gpu_device`).
+    pub(crate) gpu: Option<Arc<WgpuContext>>,
 }
 
 #[derive(Clone)]
@@ -69,6 +77,8 @@ impl TestWindow {
             edited: false,
             should_close_handler: None,
             hit_test_window_control_callback: None,
+            frame_wanted_callback: None,
+            watch_for_changes_callback: None,
             input_callback: None,
             active_status_change_callback: None,
             hover_status_change_callback: None,
@@ -76,6 +86,7 @@ impl TestWindow {
             moved_callback: None,
             input_handler: None,
             is_fullscreen: false,
+            gpu: None,
         })))
     }
 
@@ -99,6 +110,23 @@ impl TestWindow {
         drop(lock);
         callback(active);
         self.0.lock().active_status_change_callback = Some(callback);
+    }
+
+    /// What a platform's event loop asks before it sleeps.
+    pub(crate) fn frame_wanted(&self) -> bool {
+        self.0
+            .lock()
+            .frame_wanted_callback
+            .as_mut()
+            .is_some_and(|callback| callback())
+    }
+
+    /// What a platform's event loop calls before [`Self::frame_wanted`].
+    pub(crate) fn watch_for_changes(&self, ran: bool) -> Option<Duration> {
+        let mut callback = self.0.lock().watch_for_changes_callback.take()?;
+        let again = callback(ran);
+        self.0.lock().watch_for_changes_callback = Some(callback);
+        again
     }
 
     pub fn simulate_input(&mut self, event: PlatformInput) -> bool {
@@ -238,6 +266,14 @@ impl PlatformWindow for TestWindow {
 
     fn on_request_frame(&self, _callback: Box<dyn FnMut(RequestFrameOptions)>) {}
 
+    fn on_frame_wanted(&self, callback: Box<dyn FnMut() -> bool>) {
+        self.0.lock().frame_wanted_callback = Some(callback);
+    }
+
+    fn on_watch_for_changes(&self, callback: Box<dyn FnMut(bool) -> Option<Duration>>) {
+        self.0.lock().watch_for_changes_callback = Some(callback);
+    }
+
     fn on_input(&self, callback: Box<dyn FnMut(crate::PlatformInput) -> DispatchEventResult>) {
         self.0.lock().input_callback = Some(callback)
     }
@@ -270,7 +306,9 @@ impl PlatformWindow for TestWindow {
 
     fn on_appearance_changed(&self, _callback: Box<dyn FnMut()>) {}
 
-    fn draw(&self, _scene: &crate::Scene) {}
+    fn submit_frame(&self, packet: crate::frame_packet::FramePacket) {
+        packet.retire();
+    }
 
     fn sprite_atlas(&self) -> sync::Arc<dyn crate::PlatformAtlas> {
         self.0.lock().sprite_atlas.clone()
@@ -278,6 +316,53 @@ impl PlatformWindow for TestWindow {
 
     fn as_test(&mut self) -> Option<&mut TestWindow> {
         Some(self)
+    }
+
+    fn create_wgpu_surface(
+        &self,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+    ) -> Option<crate::WgpuSurfaceHandle> {
+        self.create_wgpu_surface_with_color_conversion(
+            width,
+            height,
+            format,
+            crate::SurfaceColorConversion::None,
+        )
+    }
+
+    /// A surface on the test GPU device, if the test gave the window one. No
+    /// frame presents it, so presenting is a no-op.
+    fn create_wgpu_surface_with_color_conversion(
+        &self,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+        color_conversion: crate::SurfaceColorConversion,
+    ) -> Option<crate::WgpuSurfaceHandle> {
+        let ctx = self.0.lock().gpu.clone()?;
+        let registry = ctx.surface_registry.clone();
+        let surface_id = registry.create_with_color_conversion(
+            &ctx.device,
+            width,
+            height,
+            format,
+            color_conversion,
+        );
+        Some(crate::WgpuSurfaceHandle::new(
+            ctx.device.clone(),
+            ctx.queue.clone(),
+            surface_id,
+            registry,
+            Arc::new(|| {}),
+            ctx.gpu_submit_lock.clone(),
+            ctx.device_lost.clone(),
+            width,
+            height,
+            format,
+            color_conversion,
+        ))
     }
 
     fn show_window_menu(&self, _position: Point<Pixels>) {

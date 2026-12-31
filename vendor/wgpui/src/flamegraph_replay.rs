@@ -17,8 +17,8 @@
 //!    [`crate::UiTreeCapture`] value already sitting in the calling process
 //!    (typically just taken from [`crate::take_completed_deep_capture`]/
 //!    [`crate::take_completed_ui_tree_capture`]), not a file loaded from
-//!    disk days later. That is also what an in-app viewer primarily wants:
-//!    scrub what was just captured.
+//!    disk days later. That is also what an in-app viewer (phase 7,
+//!    `WGPUI-Component`) primarily wants: scrub what was just captured.
 //! 2. **In-crate module behind `feature = "flamegraph"`, not a separate
 //!    crate.** The viewer lives in a different repo but already depends on
 //!    `gpui` directly, so a gated module costs it nothing extra to consume,
@@ -702,6 +702,7 @@ fn render_pipeline_offscreen(
         format: REPLAY_TARGET_FORMAT,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let target_view = target_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -1084,6 +1085,7 @@ fn create_placeholder_backdrop_texture_bind_group(
         format: REPLAY_TARGET_FORMAT,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let placeholder_bytes = placeholder_checkerboard_rgba(width, height, 16);
     queue.write_texture(
@@ -1189,7 +1191,7 @@ fn render_backdrop_filters_step(
 
     let color_targets = [Some(wgpu::ColorTargetState {
         format: REPLAY_TARGET_FORMAT,
-        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
         write_mask: wgpu::ColorWrites::ALL,
     })];
 
@@ -1451,6 +1453,7 @@ fn create_atlas_texture_bind_group(
         format,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     if !contents.bytes.is_empty() {
         queue.write_texture(
@@ -1519,7 +1522,11 @@ fn render_mono_sprites_step(
 ) -> Result<ReplayRenderOutput, ReplayError> {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("flamegraph_replay_mono_sprites_shader"),
-        source: wgpu::ShaderSource::Wgsl(include_str!("platform/cross/shaders/mono_sprites.wgsl").into()),
+        source: wgpu::ShaderSource::Wgsl(concat!(
+            include_str!("platform/cross/shaders/mono_sprites.wgsl"),
+            include_str!("platform/cross/shaders/text_correction.wgsl")
+        )
+        .into()),
     });
 
     let (globals_bind_group_layout, globals_bind_group) =
@@ -1884,20 +1891,9 @@ mod tests {
             memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
             display: None,
         });
-        let wanted = std::env::var("GPUI_TEST_ADAPTER").ok().map(|w| w.to_lowercase());
         let adapter = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()))
             .into_iter()
-            .find(|adapter| {
-                let Some(wanted) = wanted.as_deref() else { return true };
-                let info = adapter.get_info();
-                let kind = match info.device_type {
-                    wgpu::DeviceType::IntegratedGpu => "integrated",
-                    wgpu::DeviceType::DiscreteGpu => "discrete",
-                    wgpu::DeviceType::Cpu => "software",
-                    _ => "other",
-                };
-                kind == wanted || info.name.to_lowercase().contains(wanted)
-            })?;
+            .next()?;
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
     }
 
@@ -2478,63 +2474,5 @@ mod tests {
         assert!(pixel[1] < 60, "expected little green in the center pixel, got {pixel:?}");
         assert!(pixel[2] < 60, "expected little blue in the center pixel, got {pixel:?}");
         assert!(pixel[3] > 200, "expected an opaque center pixel, got {pixel:?}");
-    }
-
-    fn replay_path_alpha_column(vertices: &[TestPathVertex], width: u32, height: u32) -> Option<Vec<u8>> {
-        let (device, queue) = create_headless_device()?;
-        let capture = DeepCapture {
-            draw_calls: vec![DeepCaptureDrawCall {
-                sequence: 0,
-                kind: DrawCallKind::Paths,
-                pipeline_label: "paths",
-                pass_label: "main",
-                vertex_range: (0, vertices.len() as u32),
-                instance_range: (0, 1),
-                bind_group_count: 2,
-                buffer_kind: Some(DeepCaptureBufferKind::Paths),
-                atlas_texture_id: None,
-                surface_id: None,
-            }],
-            buffer_contents: vec![DeepCaptureBufferContents {
-                kind: DeepCaptureBufferKind::Paths,
-                bytes: bytemuck::cast_slice(vertices).to_vec(),
-            }],
-            texture_contents: Vec::new(),
-            resources_finalized: true,
-        };
-        let output = render_deep_capture_step(&device, &queue, &DeepCaptureReplay::new(capture), 0, width, height)
-            .expect("replaying the antialiased stroke should succeed");
-        Some((0..height).map(|y| output.pixel(width / 2, y).expect("in bounds")[3]).collect())
-    }
-
-    fn horizontal_aa_stroke(center_y: f32, half_width: f32) -> Vec<TestPathVertex> {
-        let reach = half_width + 1.0;
-        let v = |x: f32, side: f32| TestPathVertex {
-            xy_position: [x, center_y + side * reach],
-            st_position: [side * reach, -1.0 - half_width],
-            hsla: [0.0, 1.0, 0.5, 1.0],
-            content_mask_origin: [-1000.0, -1000.0],
-            content_mask_size: [2000.0, 2000.0],
-        };
-        vec![v(-10.0, -1.0), v(50.0, -1.0), v(50.0, 1.0), v(-10.0, -1.0), v(50.0, 1.0), v(-10.0, 1.0)]
-    }
-
-    #[test]
-    fn antialiased_stroke_alpha_is_the_pixel_coverage() {
-        let Some(on_row) = replay_path_alpha_column(&horizontal_aa_stroke(4.5, 0.5), 32, 9) else {
-            eprintln!("skipping antialiased_stroke_alpha_is_the_pixel_coverage: no wgpu adapter available");
-            return;
-        };
-        assert!(on_row[4] > 245, "row-aligned 1 px stroke must be opaque: {on_row:?}");
-        assert!(on_row[3] < 10 && on_row[5] < 10, "no bleed off a row-aligned stroke: {on_row:?}");
-
-        let straddling = replay_path_alpha_column(&horizontal_aa_stroke(4.0, 0.5), 32, 9).unwrap();
-        for row in [3, 4] {
-            assert!((118..=138).contains(&straddling[row]), "half coverage expected on row {row}: {straddling:?}");
-        }
-        assert!(straddling[1] == 0 && straddling[6] == 0, "coverage must vanish past the fringe: {straddling:?}");
-
-        let hairline = replay_path_alpha_column(&horizontal_aa_stroke(4.5, 0.25), 32, 9).unwrap();
-        assert!((118..=138).contains(&hairline[4]), "0.5 px stroke covers half its pixel: {hairline:?}");
     }
 }

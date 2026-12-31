@@ -4,16 +4,22 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+description = "The GPUI window, orbit camera, sliders and render thread every GPUI-3D engine plugs into."
 
 [features]
-# Backend du renderer de l'UI : wgpu (abstraction multi-API) ou natif (Vulkan, D3D12, OpenGL, Metal).
-wgpu = ["gpui/wgpu", "dep:wgpu"]
+# What draws the UI: wgpu (many APIs behind one), or one native API and no wgpu in the binary.
+wgpu = ["gpui/wgpu", "dep:wgpu", "dep:bytemuck"]
 vulkan = ["gpui/vulkan"]
 dx12 = ["gpui/dx12"]
 opengl = ["gpui/opengl"]
 metal = ["gpui/metal"]
+# Volumes from image files (`slices::read`).
+image = ["dep:image"]
 
 [dependencies]
 gpui.workspace = true
 wgpu = { workspace = true, optional = true }
+bytemuck = { workspace = true, optional = true }
 glam.workspace = true
+log = "0.4"
+image = { version = "0.25", optional = true, default-features = false, features = ["png", "jpeg", "tiff"] }

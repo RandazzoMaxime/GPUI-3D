@@ -1,92 +1,71 @@
 # GPUI-3D
 
-## A repo to quickly start a GPUI project that needs 3D!
+**A GPUI interface on top, your real-time 3D engine underneath.** One GPU device, no copies, and
+the interface is never redrawn for a 3D frame. Windows, macOS, Linux, Android, iOS.
 
-[GPUI](https://www.gpui.rs/) UI on top, your real-time 3D engine underneath — one GPU device,
-zero copies, and the UI is never redrawn for a 3D frame. Pick a variant, copy its folder, replace
-the cube.
+[![Meadow](docs/screenshots/demo-meadow.jpg)](demos/meadow)
 
-| Vulkan | Direct3D 12 | OpenGL |
+| [Ocean](demos/ocean) | [Post-processing](demos/postfx) | [Volume](demos/volume) |
 |---|---|---|
-| ![Vulkan](docs/screenshots/vulkan-native.png) | ![Direct3D 12](docs/screenshots/d3d12-native.png) | ![OpenGL](docs/screenshots/opengl-native.png) |
-| **Metal** | **wgpu** | **UI example (backdrop blur)** |
-| ![Metal](docs/screenshots/metal-native.png) | ![wgpu](docs/screenshots/wgpu.png) | ![Backdrop blur](docs/screenshots/ui-blur-showcase.png) |
-
-## Supported backends
-
-Two ways to render the UI:
-
-- **wgpu** — the UI goes through wgpu; your 3D engine uses wgpu or the native API behind it.
-- **Full native** — the UI *and* your 3D engine both use the native API directly. No wgpu in the
-  binary.
-
-| Variant | 3D engine | UI renderer | Platform |
-|---|---|---|---|
-| [`GPUI-WGPU`](GPUI-WGPU/src/main.rs) | wgpu | wgpu | Windows, macOS (Linux untested) |
-| [`GPUI-VULKAN`](GPUI-VULKAN/src/main.rs) | Vulkan | Vulkan (native) | Windows, Vulkan 1.3 (Linux untested) |
-| [`GPUI-DX12`](GPUI-DX12/src/dx12_cube.rs) | Direct3D 12 | Direct3D 12 (native) | Windows 10+ |
-| [`GPUI-OPENGL`](GPUI-OPENGL/src/opengl_cube.rs) | OpenGL 4.5 | OpenGL 4.5 (native) | Windows |
-| [`GPUI-METAL`](GPUI-METAL/src/metal_cube.rs) | Metal | Metal (native) | macOS |
-
-## Quickstart
-
-You need stable Rust and a GPU driver for the API you pick (plus the Xcode command line tools on
-macOS).
+| ![Ocean](docs/screenshots/demo-ocean.jpg) | ![Post-processing](docs/screenshots/demo-postfx.jpg) | ![Volume](docs/screenshots/demo-volume.jpg) |
+| **[Galaxy](demos/galaxy)** | **[Shader playground](demos/playground)** | **[The starter cube](GPUI-WGPU)** |
+| ![Galaxy](docs/screenshots/demo-galaxy.jpg) | ![Playground](docs/screenshots/demo-playground.jpg) | ![Cube](docs/screenshots/wgpu.png) |
 
 ```bash
-cargo run -p gpui-vulkan    # or gpui-dx12, gpui-opengl, gpui-metal, gpui-wgpu
+git clone https://github.com/RandazzoMaxime/GPUI-3D && cd GPUI-3D
+cargo run --release -p demo-gallery
 ```
 
-Drag to orbit the cube, scroll to zoom. Run one variant at a time (`-p`).
+## Start your own
 
-To start your own project:
+```bash
+cargo generate RandazzoMaxime/GPUI-3D templates/app --name my-app
+```
 
-1. Copy the variant folder you want.
-2. Replace the cube (`CUBE_*`) and the shader with your scene.
-3. Keep the `Renderer` shape: `new(surface)` creates your GPU resources, `render(surface, scene)`
-   draws one frame and publishes it.
-4. Build your UI in `shell/src/lib.rs` (`Shell::render`).
+An app with state, components, a 3D engine and its shader, one file each. To add 3D to a GPUI
+app you already have, it is one dependency and one element: see the
+**[quickstart](docs/QUICKSTART_WITH_3D.md)**.
+
+```rust
+let viewport = cx.new(|cx| Viewport::new(&Engine::new::<MyEngine>("Mine"), window, cx));
+```
+
+## Choose what draws
+
+| Variant | Your engine speaks | wgpu in the binary | Systems |
+|---|---|---|---|
+| [`GPUI-WGPU`](GPUI-WGPU/src/main.rs) | wgpu | yes | all |
+| [`GPUI-VULKAN`](GPUI-VULKAN/src/main.rs) | Vulkan 1.3 | no | Windows, Linux |
+| [`GPUI-DX12`](GPUI-DX12/src/dx12_cube.rs) | Direct3D 12 | no | Windows |
+| [`GPUI-OPENGL`](GPUI-OPENGL/src/opengl_cube.rs) | OpenGL 4.5 | no | Windows |
+| [`GPUI-METAL`](GPUI-METAL/src/metal_cube.rs) | Metal | no | macOS |
+
+Take wgpu unless you have a reason not to. The native variants are for an engine that already
+speaks its API: the interface then draws through that API too, on the same device. Run one at a
+time: `cargo run --release -p gpui-vulkan`.
 
 ## How it works
 
-- GPUI creates the GPU device; your engine renders on the **same device** through native
-  handles (`VkDevice`, `ID3D12Device`, a shared GL context, `MTLDevice`).
-- Your engine draws into a **triple-buffered surface** that the UI composites directly — no
-  readback, no copy.
-- Your engine runs on **its own thread** and publishes frames with `swap_buffers()` +
-  `request_window_redraw()`, so the UI is recomposed from cache instead of redrawn.
+- GPUI creates the GPU device and your engine draws on it, into a triple-buffered surface the
+  interface composes directly.
+- Your engine has its own thread. It publishes a frame and wakes the window, which recomposes
+  from its cached scene.
+- GPUI stays close to upstream: native APIs plug in under wgpu's own names, so an update is
+  [one script](docs/UPSTREAM.md).
 
-More details — the internal GPU layer, per-API synchronization rules, how each backend was
-verified — in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
-
-## Useful environment variables
-
-| Variable | Effect |
+| Read | For |
 |---|---|
-| `GPUI3D_TIME=1.3` | Freezes the scene (handy for screenshots and comparisons). |
-| `WGPU_BACKEND=vulkan\|dx12\|metal\|gl` | Forces the wgpu backend in `GPUI-WGPU`. |
-| `GPUI_D3D12_DEBUG=1` | D3D12 debug layer, messages on stderr. |
-| `GPUI_GL_DEBUG=1` | OpenGL debug context, errors on stderr. |
-| `MTL_DEBUG_LAYER=1` | Metal API validation. |
-| `GPUI_FRAME_DUMP=frame.bmp` | Saves every presented frame as a BMP (wgpu and Metal). |
-
-## Known limitations
-
-- OpenGL uses WGL: Windows only for now.
-- Linux is untested.
-- Window resizing has not been tested interactively on Metal.
-- Backdrop blurs look slightly different between Vulkan and the other APIs (opaque vs.
-  premultiplied window alpha) — the same difference you get with wgpu.
+| [Quickstart](docs/QUICKSTART_WITH_3D.md) | A new app, or 3D in the one you have |
+| [Architecture](docs/ARCHITECTURE.md) | Threads, buffers, fences, the rules of each API |
+| [Troubleshooting and performance](docs/TROUBLESHOOTING.md) | Errors, environment variables, measures, what is tested |
+| [Phones](docs/MOBILE.md) | Android and iOS builds |
+| [Upstream](docs/UPSTREAM.md) | Which GPUI this is, and how to update it |
 
 ## Contributing
 
-Fork the repo, work on your fork, open a pull request against `main`. Do not
-create branches, push, or merge on this repository — see [CONTRIBUTING.md](CONTRIBUTING.md).
+From a fork, by pull request: see [CONTRIBUTING.md](CONTRIBUTING.md). A demo is a good first one.
 
 ## License
 
-Original GPUI-3D code is [0BSD](LICENSE): reuse it for anything. A credit is
-welcome, never required.
-
-Third-party code in `vendor/` keeps its own license (`vendor/wgpui` is
-Apache-2.0) — see [NOTICE](NOTICE).
+[0BSD](LICENSE): reuse it for anything, credit welcome and never required. `vendor/wgpui` is
+Apache-2.0, see [NOTICE](NOTICE).

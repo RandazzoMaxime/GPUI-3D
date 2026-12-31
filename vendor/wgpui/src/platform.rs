@@ -8,13 +8,13 @@ mod test;
 pub(crate) mod cross;
 
 use crate::platform::cross::platform::CrossPlatform;
-use crate::RendererBackend;
+use crate::WgpuOptions;
 use crate::{
     Action, AnyWindowHandle, App, AsyncWindowContext, BackgroundExecutor, Bounds,
     DEFAULT_WINDOW_SIZE, DevicePixels, DispatchEventResult, Font, FontId, FontMetrics, FontRun,
     ForegroundExecutor, GlyphId, GpuSpecs, ImageSource, Keymap, LineLayout, Pixels, PlatformInput,
     Point, Priority, RealtimePriority, RenderGlyphParams, RenderImage, RenderImageParams,
-    RenderSvgParams, Scene, ShapedGlyph, ShapedRun, SharedString, Size, SvgRenderer,
+    RenderSvgParams, ShapedGlyph, ShapedRun, SharedString, Size, SvgRenderer,
     SystemWindowTab, Task, TaskLabel, Window, WindowControlArea,
     hash, point, px, size,
 };
@@ -25,7 +25,6 @@ use image::codecs::gif::GifDecoder;
 use image::{AnimationDecoder as _, Frame};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use schemars::JsonSchema;
-use seahash::SeaHasher;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use std::borrow::Cow;
@@ -56,22 +55,29 @@ pub use test::TestDispatcher;
 
 /// Returns a background executor for the current platform.
 pub fn background_executor() -> BackgroundExecutor {
-    current_platform(true, None).background_executor()
+    current_platform(true, WgpuOptions::default(), None).background_executor()
 }
 
-/// GPUI-3D : `backend` = `None` quand aucun backend de rendu n'est compilé (ou en headless).
-pub(crate) fn current_platform(headless: bool, backend: Option<RendererBackend>) -> Rc<CrossPlatform> {
+pub(crate) fn current_platform(
+    headless: bool,
+    wgpu_options: WgpuOptions,
+    locale: Option<String>,
+) -> Rc<CrossPlatform> {
     if headless {
         Rc::new(
-            CrossPlatform::new_headless(backend)
+            CrossPlatform::new_headless(wgpu_options, locale)
                 .expect("Failed to initialize headless platform"),
         )
     } else {
-        Rc::new(CrossPlatform::new(backend).expect("Failed to initialize platform"))
+        Rc::new(CrossPlatform::new(wgpu_options, locale).expect("Failed to initialize platform"))
     }
 }
 
 pub(crate) trait Platform: 'static {
+    /// Why there is no GPU to draw windows with.
+    fn gpu_error(&self) -> Option<String> {
+        None
+    }
     fn background_executor(&self) -> BackgroundExecutor;
     fn foreground_executor(&self) -> ForegroundExecutor;
     fn text_system(&self) -> Arc<dyn PlatformTextSystem>;
@@ -96,16 +102,6 @@ pub(crate) trait Platform: 'static {
         handle: AnyWindowHandle,
         options: WindowParams,
     ) -> anyhow::Result<Box<dyn PlatformWindow>>;
-
-    fn attach_window(
-        &self,
-        _handle: AnyWindowHandle,
-        _external_handle: ExternalWindowHandle,
-    ) -> anyhow::Result<Box<dyn PlatformWindow>> {
-        Err(anyhow::anyhow!(
-            "External window mode not supported on this platform"
-        ))
-    }
 
     /// Returns the appearance of the application's windows.
     fn window_appearance(&self) -> WindowAppearance;
@@ -160,7 +156,7 @@ pub(crate) trait Platform: 'static {
     fn should_auto_hide_scrollbars(&self) -> bool;
 
     fn write_to_clipboard(&self, item: ClipboardItem);
-    fn read_from_clipboard(&self) -> Option<ClipboardItem>;
+    fn read_from_clipboard(&self, formats: &[ClipboardFormat]) -> Option<ClipboardItem>;
 
     fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>>;
     fn read_credentials(&self, url: &str) -> Task<Result<Option<(String, Vec<u8>)>>>;
@@ -341,13 +337,38 @@ impl Tiling {
     }
 }
 
-#[derive(Debug, Copy, Clone, Eq, PartialEq, Default)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub(crate) struct RequestFrameOptions {
-    /// Une surface wgpu a publié une trame que le compositeur n'a pas encore
-    /// promue en `display` : la présenter, même sans vue sale.
-    pub(crate) require_presentation: bool,
     /// Force refresh of all rendering states when true
     pub(crate) force_render: bool,
+    /// The compositor took the last frame: a new one may be built. `false`
+    /// leaves a dirty window dirty until the compositor wakes it.
+    pub(crate) frame_credit: bool,
+}
+
+/// See [`PlatformWindow::snapshot_frame`]. Pixels are tightly packed RGBA8 rows.
+pub(crate) struct FrameSnapshot {
+    pub width: u32,
+    pub height: u32,
+    pub presented: Vec<u8>,
+    pub fresh: Vec<u8>,
+    pub renderer_report: String,
+}
+
+/// Pixels captured from a region of the last presented frame.
+#[derive(Debug, Clone)]
+pub struct ElementCapture {
+    pub width: u32,
+    pub height: u32,
+    /// Tightly packed RGBA8 pixels, top row first.
+    pub rgba: Vec<u8>,
+}
+
+pub(crate) struct FrameCaptureRequest {
+    pub bounds: Bounds<Pixels>,
+    pub scale_factor: f32,
+    pub size: Size<u32>,
+    pub completion: oneshot::Sender<ElementCapture>,
 }
 
 pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
@@ -359,6 +380,10 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn scale_factor(&self) -> f32;
     fn appearance(&self) -> WindowAppearance;
     fn display(&self) -> Option<Rc<dyn PlatformDisplay>>;
+    /// GPUI-3D: see [`crate::Window::safe_area_insets`].
+    fn safe_area_insets(&self) -> crate::Edges<Pixels> {
+        crate::Edges::default()
+    }
     fn is_resizing(&self) -> bool {
         false
     }
@@ -376,6 +401,11 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     ) -> Option<oneshot::Receiver<usize>>;
     fn activate(&self);
     fn is_active(&self) -> bool;
+    /// Whether the window is minimized (iconified). A minimized window shows
+    /// nothing: whatever draws into it may stop.
+    fn is_minimized(&self) -> bool {
+        false
+    }
     fn is_hovered(&self) -> bool;
     fn set_title(&mut self, title: &str);
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance);
@@ -383,10 +413,22 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn zoom(&self);
     fn toggle_fullscreen(&self);
     fn is_fullscreen(&self) -> bool;
+    fn on_accessibility_request(
+        &self,
+        _callback: Box<dyn FnMut(crate::accessibility::AccessibilityRequest)>,
+    ) {
+    }
+    fn update_accessibility(&self, _tree: &mut dyn FnMut() -> native_accesskit::TreeUpdate) {}
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>);
-    /// Prédicat « cette fenêtre a quelque chose à montrer », interrogé hors
-    /// dessin par la boucle d'événements.
-    fn on_wants_frame(&self, _callback: Box<dyn FnMut() -> bool>) {}
+    /// Asks the window whether it has anything to do in a frame. A platform
+    /// that schedules frames itself must ask after running application code,
+    /// before it sleeps: marking a window dirty does not wake the platform.
+    fn on_frame_wanted(&self, _callback: Box<dyn FnMut() -> bool>) {}
+    /// Lets the window look for changes that marked nothing dirty
+    /// ([`Window::watch_for_changes`]). Such a platform must call it before it
+    /// asks whether a frame is wanted, with whether it ran application code
+    /// since the last call, and again after the returned time at the latest.
+    fn on_watch_for_changes(&self, _callback: Box<dyn FnMut(bool) -> Option<Duration>>) {}
     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>);
     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>);
     fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>);
@@ -396,31 +438,44 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>);
     fn on_close(&self, callback: Box<dyn FnOnce()>);
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
-    fn draw(&self, scene: &Scene);
-    fn completed_frame(&self) {}
-
-    /// Rebascule la swapchain sur un autre mode de presentation, a chaud.
-    /// `false` si la plateforme ou la surface ne le permet pas.
-    fn set_present_mode(&self, _mode: crate::WindowPresentMode) -> bool {
+    /// Hand a finished frame to the window's compositor, which draws and
+    /// presents it (`.agents/UI_COMPOSITOR_DESIGN.md`). A platform with no GPU
+    /// frame drops it.
+    fn submit_frame(&self, packet: crate::frame_packet::FramePacket);
+    /// Whether the window may build a frame now. With the threaded
+    /// compositor, `false` while the last submitted frame is not taken yet;
+    /// the window is woken when it is (credit pacing).
+    fn frame_credit(&self) -> bool {
+        true
+    }
+    /// A new frame of an external surface: `true` when the platform's
+    /// compositor shows it without a UI draw (the threaded compositor), so
+    /// the window need not be marked dirty.
+    fn composite_surface_frames(&self) -> bool {
         false
     }
+    fn completed_frame(&self) {}
 
-    /// `key == 0` recopie le framebuffer à chaque filtre. `key > 0` fige la
-    /// copie tant que `key` ne change pas (modale ouverte : l'UI derrière
-    /// ne bouge pas).
-    fn lock_glass_backdrop(&self, _key: u32) {}
+    /// Frame snapshot (`WGPUI_FRAME_SNAPSHOT`): what the renderer last put on
+    /// screen, `scene` drawn by a renderer with no cross-frame state, and the
+    /// renderer's view of `scene`. `None` without a GPU renderer.
+    fn snapshot_frame(&self, _scene: &crate::Scene) -> Option<FrameSnapshot> {
+        None
+    }
 
-    /// Drain this window's own pending slab re-record requests (retained
-    /// rendering, spec #94): keys whose GPU residency was poisoned or evicted
-    /// renderer-side, so the layer rebuilds before its slab is drawn again.
+    /// Drain this window's compositor feedback (retained rendering, spec
+    /// #94): layers whose GPU residency was poisoned or evicted, so they
+    /// rebuild before their slab is drawn again, and atlas pages found
+    /// destroyed under content drawn without a layer key, so the layers whose
+    /// retained sprites sit on them are recorded again.
     ///
     /// Must return only this window's requests. A shared queue would let one
     /// window's draw consume another window's keys — `LayerKey` is unique per
     /// window, not per process — and the stolen request would never be
     /// honored, leaving the owner's layers skipping draws indefinitely.
     /// Default empty for platforms without a slab-backed renderer.
-    fn take_slab_rerecord_requests(&mut self) -> Vec<crate::LayerKey> {
-        Vec::new()
+    fn take_renderer_requests(&mut self) -> crate::frame_packet::RendererRequests {
+        Default::default()
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
@@ -484,20 +539,8 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>);
 
-    /// Surface triple-buffer pour un rendu externe, sur le device de l'UI.
-    /// `None` sans renderer GPU.
-    fn create_surface(
-        &self,
-        _width: u32,
-        _height: u32,
-        _format: crate::SurfaceFormat,
-    ) -> Option<crate::SurfaceHandle> {
-        None
-    }
-
     /// Create a double-buffered WGPU surface handle for external rendering.
     /// Returns `None` on platforms that don't use the WGPU renderer.
-    #[cfg(feature = "wgpu")]
     fn create_wgpu_surface(
         &self,
         _width: u32,
@@ -505,6 +548,19 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         _format: wgpu::TextureFormat,
     ) -> Option<crate::WgpuSurfaceHandle> {
         None
+    }
+
+    /// Create an external WGPU surface with an explicit compositor color
+    /// conversion. The default implementation preserves the legacy surface
+    /// behavior for platforms that do not implement the extended API.
+    fn create_wgpu_surface_with_color_conversion(
+        &self,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+        _color_conversion: crate::SurfaceColorConversion,
+    ) -> Option<crate::WgpuSurfaceHandle> {
+        self.create_wgpu_surface(width, height, format)
     }
 
     /// Current GPU memory footprint of this window's renderer (Phase 3 of the
@@ -829,12 +885,6 @@ impl<T> ops::Index<usize> for AtlasTextureList<T> {
 }
 
 impl<T> AtlasTextureList<T> {
-    #[allow(unused)]
-    fn drain(&mut self) -> std::vec::Drain<'_, Option<T>> {
-        self.free_list.clear();
-        self.textures.drain(..)
-    }
-
     #[allow(dead_code)]
     fn iter_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut T> {
         self.textures.iter_mut().flatten()
@@ -946,6 +996,25 @@ impl PlatformInputHandler {
             .ok();
     }
 
+    pub(crate) fn commit_text(&mut self, text: &str) {
+        self.cx
+            .update(|window, cx| {
+                window.invalidate_pending_key_input(cx);
+                self.handler.replace_text_in_range(None, text, window, cx);
+            })
+            .ok();
+    }
+
+    pub(crate) fn invalidate_pending_key_input(&mut self) {
+        self.cx
+            .update(|window, cx| window.invalidate_pending_key_input(cx))
+            .ok();
+    }
+
+    pub(crate) fn has_marked_text(&mut self, window: &mut Window, cx: &mut App) -> bool {
+        self.handler.marked_text_range(window, cx).is_some()
+    }
+
     pub fn replace_and_mark_text_in_range(
         &mut self,
         range_utf16: Option<Range<usize>>,
@@ -954,6 +1023,7 @@ impl PlatformInputHandler {
     ) {
         self.cx
             .update(|window, cx| {
+                window.invalidate_pending_key_input(cx);
                 self.handler.replace_and_mark_text_in_range(
                     range_utf16,
                     new_text,
@@ -967,7 +1037,10 @@ impl PlatformInputHandler {
 
     pub(crate) fn unmark_text(&mut self) {
         self.cx
-            .update(|window, cx| self.handler.unmark_text(window, cx))
+            .update(|window, cx| {
+                window.invalidate_pending_key_input(cx);
+                self.handler.unmark_text(window, cx);
+            })
             .ok();
     }
 
@@ -1479,11 +1552,6 @@ impl PromptButton {
         PromptButton::Cancel(label.into())
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn is_cancel(&self) -> bool {
-        matches!(self, PromptButton::Cancel(_))
-    }
-
     /// Returns the label of the button
     pub fn label(&self) -> &SharedString {
         match self {
@@ -1595,13 +1663,32 @@ pub enum CursorStyle {
     None,
 }
 
+/// Identifies an application-defined clipboard representation on each platform.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ClipboardFormat {
+    /// MIME type used on Linux and as the registered format name on Windows.
+    pub mime_type: &'static str,
+    /// Uniform type identifier used by macOS. This must be a valid UTI, not a MIME type.
+    pub macos_uti: &'static str,
+}
+
+impl ClipboardFormat {
+    pub(crate) fn native_name(self) -> &'static str {
+        if cfg!(target_os = "macos") {
+            self.macos_uti
+        } else {
+            self.mime_type
+        }
+    }
+}
+
 /// A clipboard item that should be copied to the clipboard
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ClipboardItem {
     entries: Vec<ClipboardEntry>,
 }
 
-/// Either a ClipboardString or a ClipboardImage
+/// A representation of clipboard content.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ClipboardEntry {
     /// A string entry
@@ -1610,36 +1697,36 @@ pub enum ClipboardEntry {
     Image(Image),
     /// A file entry
     ExternalPaths(crate::ExternalPaths),
+    /// Application-defined binary data.
+    Custom {
+        /// Identifies the representation's format.
+        format: ClipboardFormat,
+        /// Bytes encoded by the application.
+        data: Vec<u8>,
+    },
 }
 
 impl ClipboardItem {
-    /// Create a new ClipboardItem::String with no associated metadata
+    /// Create a new clipboard text item.
     pub fn new_string(text: String) -> Self {
         Self {
             entries: vec![ClipboardEntry::String(ClipboardString::new(text))],
         }
     }
 
-    /// Create a new ClipboardItem::String with the given text and associated metadata
-    pub fn new_string_with_metadata(text: String, metadata: String) -> Self {
-        Self {
-            entries: vec![ClipboardEntry::String(ClipboardString {
-                text,
-                metadata: Some(metadata),
-            })],
+    /// Add or replace an application-defined representation alongside existing content.
+    pub fn with_custom(mut self, format: ClipboardFormat, data: Vec<u8>) -> Self {
+        if let Some(ClipboardEntry::Custom { data: stored, .. }) = self.entries.iter_mut().find(
+            |entry| matches!(entry, ClipboardEntry::Custom { format: stored, .. } if *stored == format),
+        ) {
+            *stored = data;
+        } else {
+            self.entries.push(ClipboardEntry::Custom { format, data });
         }
+        self
     }
 
-    /// Create a new ClipboardItem::String with the given text and associated metadata
-    pub fn new_string_with_json_metadata<T: Serialize>(text: String, metadata: T) -> Self {
-        Self {
-            entries: vec![ClipboardEntry::String(
-                ClipboardString::new(text).with_json_metadata(metadata),
-            )],
-        }
-    }
-
-    /// Create a new ClipboardItem::Image with the given image with no associated metadata
+    /// Create a new clipboard item with the given image.
     pub fn new_image(image: &Image) -> Self {
         Self {
             entries: vec![ClipboardEntry::Image(image.clone())],
@@ -1652,7 +1739,7 @@ impl ClipboardItem {
         let mut answer = String::new();
 
         for entry in self.entries.iter() {
-            if let ClipboardEntry::String(ClipboardString { text, metadata: _ }) = entry {
+            if let ClipboardEntry::String(ClipboardString { text }) = entry {
                 answer.push_str(text);
             }
         }
@@ -1675,14 +1762,15 @@ impl ClipboardItem {
         }
     }
 
-    /// If this item is one ClipboardEntry::String, returns its metadata.
-    pub fn metadata(&self) -> Option<&String> {
-        match self.entries().first() {
-            Some(ClipboardEntry::String(clipboard_string)) if self.entries.len() == 1 => {
-                clipboard_string.metadata.as_ref()
-            }
+    /// Get the bytes of an application-defined representation.
+    pub fn custom(&self, format: ClipboardFormat) -> Option<&[u8]> {
+        self.entries.iter().find_map(|entry| match entry {
+            ClipboardEntry::Custom {
+                format: stored,
+                data,
+            } if *stored == format => Some(data.as_slice()),
             _ => None,
-        }
+        })
     }
 
     /// Get the item's entries
@@ -1907,23 +1995,12 @@ impl Image {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ClipboardString {
     pub(crate) text: String,
-    pub(crate) metadata: Option<String>,
 }
 
 impl ClipboardString {
     /// Create a new clipboard string with the given text
     pub fn new(text: String) -> Self {
-        Self {
-            text,
-            metadata: None,
-        }
-    }
-
-    /// Return a new clipboard item with the metadata replaced by the given metadata,
-    /// after serializing it as JSON.
-    pub fn with_json_metadata<T: Serialize>(mut self, metadata: T) -> Self {
-        self.metadata = Some(serde_json::to_string(&metadata).unwrap());
-        self
+        Self { text }
     }
 
     /// Get the text of the clipboard string
@@ -1936,41 +2013,11 @@ impl ClipboardString {
         self.text
     }
 
-    /// Get the metadata of the clipboard string, formatted as JSON
-    pub fn metadata_json<T>(&self) -> Option<T>
-    where
-        T: for<'a> Deserialize<'a>,
-    {
-        self.metadata
-            .as_ref()
-            .and_then(|m| serde_json::from_str(m).ok())
-    }
-
-    pub(crate) fn text_hash(text: &str) -> u64 {
-        let mut hasher = SeaHasher::new();
-        text.hash(&mut hasher);
-        hasher.finish()
-    }
 }
 
 impl From<String> for ClipboardString {
     fn from(value: String) -> Self {
-        Self {
-            text: value,
-            metadata: None,
-        }
+        Self { text: value }
     }
 }
 
-/// Wrapper for an external window to render to and receive events - not managed by gpui.
-#[derive(Debug, Clone)]
-pub struct ExternalWindowHandle {
-    /// External window handle.
-    pub handle: raw_window_handle::RawWindowHandle,
-    /// Bounds of the target surface
-    pub bounds: Bounds<Pixels>,
-    /// External window scale factor.
-    pub scale_factor: f32,
-    /// Type-erased surface handle.
-    pub surface_handle: Option<*mut std::ffi::c_void>,
-}

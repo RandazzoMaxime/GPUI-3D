@@ -1,15 +1,16 @@
 use crate::{
-    BackgroundExecutor, Capslock, DevicePixels, DummyKeyboardMapper, ExternalPaths, FileDropEvent,
-    ForegroundExecutor, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent,
-    MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels, Platform,
-    PlatformInput, PlatformWindow as _, PriorityQueueReceiver, RunnableVariant, ScrollWheelEvent,
-    RendererBackend, Size,
+    BackgroundExecutor, Capslock, DummyKeyboardMapper, ExternalPaths, FileDropEvent,
+    ForegroundExecutor, KeyDownEvent, KeyUpEvent, Keystroke, ModifierSides, Modifiers,
+    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Platform, PlatformInput, PlatformWindow as _, PriorityQueueReceiver,
+    RunnableVariant, ScrollWheelEvent, WgpuOptions,
     platform::cross::{
+        compositor::Compositor,
         dispatcher::{CrossEvent, Dispatcher},
-        gpu::GpuContext,
         keyboard::CrossKeyboardLayout,
+        render_context::{ContextSlot, WgpuContext},
         text_system::CosmicTextSystem,
-        window::CrossWindow,
+        window::{CrossWindow, ImeCompositionState},
     },
     point,
 };
@@ -17,8 +18,22 @@ use crate::{
 #[cfg(target_os = "macos")]
 use winit::platform::macos::WindowAttributesExtMacOS;
 
-#[cfg(target_os = "windows")]
-use winit::platform::windows::WindowAttributesExtWindows;
+/// The context to use instead of `context`, whose GPU cannot present to
+/// `window`. `None` if it can, or if no GPU that can was found.
+#[cfg(not(target_family = "wasm"))]
+fn presentable_context(
+    context: &WgpuContext,
+    options: &WgpuOptions,
+    window: &winit::window::Window,
+) -> Option<std::sync::Arc<WgpuContext>> {
+    match context.presenting_to(options, window) {
+        Ok(replacement) => replacement.map(std::sync::Arc::new),
+        Err(error) => {
+            log::error!("No GPU can present to the window: {error:#}");
+            None
+        }
+    }
+}
 
 fn device_button_to_gpui(button: u32) -> Option<MouseButton> {
     match button {
@@ -30,63 +45,206 @@ fn device_button_to_gpui(button: u32) -> Option<MouseButton> {
         _ => None,
     }
 }
-use anyhow::Result;
-#[cfg(not(target_family = "wasm"))]
-use arboard::Clipboard;
+use crate::time_ext::Instant;
+use anyhow::{Context as _, Result};
+#[cfg(not(any(target_family = "wasm", gpui_mobile)))]
+use arboard::Clipboard as ArboardClipboard;
+#[cfg(not(any(target_family = "wasm", gpui_mobile)))]
+use clipboard_rs::{
+    Clipboard as _, ClipboardContent, ClipboardContext, ContentFormat, RustImageData,
+    common::RustImage as _,
+};
 use collections::FxHashMap;
 use std::{
     cell::{Cell, RefCell},
     collections::HashSet,
-    io::{Read, Write},
     path::PathBuf,
     rc::Rc,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
+    sync::Arc,
 };
-use crate::time_ext::Instant;
 
 #[cfg(not(target_family = "wasm"))]
-use std::{fs::{self, OpenOptions}, net::{TcpListener, TcpStream}, thread};
+use super::single_instance::SingleInstance;
 use winit::event_loop::ActiveEventLoop;
 
-thread_local! {
-    static ACTIVE_CONTEXT: Cell<Option<(*const ActiveEventLoop, *mut AppState)>> = Cell::new(None);
+/// The winit event loop and `AppState` for the callback currently running on
+/// the event-loop thread. Shared between `CrossPlatform` (which needs it to
+/// answer `Platform` calls made from inside callbacks) and `AppState` (which
+/// sets it around each callback).
+type ActiveContext = Rc<Cell<Option<(*const ActiveEventLoop, *mut AppState)>>>;
+
+/// `PULSAR_OFFSCREEN_WINDOWS=1` opens every window far off the desktop, never activated, and
+/// never focuses, raises, maximizes or moves it back, so scripted runs (MCP checks) never come
+/// in front of the user. Screenshots still render.
+pub(crate) fn offscreen_windows() -> bool {
+    static OFFSCREEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFFSCREEN
+        .get_or_init(|| std::env::var_os("PULSAR_OFFSCREEN_WINDOWS").is_some_and(|v| v == "1"))
 }
 
-// Helper to access the context
-fn with_active_context<R>(f: impl FnOnce(&ActiveEventLoop, &mut AppState) -> R) -> Option<R> {
-    ACTIVE_CONTEXT.with(|storage| {
-        let (loop_ptr, app_ptr) = storage.get()?;
-        // SAFETY: We strictly manage these pointers during winit callbacks
-        unsafe { Some(f(&*loop_ptr, &mut *app_ptr)) }
-    })
+/// `PULSAR_BACKGROUND_WINDOWS=1` opens every window at its normal place on the desktop but
+/// behind every other window, never activated, so a scripted run never comes in front of the
+/// user, who can still bring it up from the taskbar. Like [`offscreen_windows`], the app never
+/// focuses, raises, maximizes or moves it itself.
+pub(crate) fn background_windows() -> bool {
+    static BACKGROUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *BACKGROUND
+        .get_or_init(|| std::env::var_os("PULSAR_BACKGROUND_WINDOWS").is_some_and(|v| v == "1"))
+}
+
+/// Either mode is on: the app must not focus, activate, raise, maximize or move windows.
+pub(crate) fn quiet_windows() -> bool {
+    offscreen_windows() || background_windows()
+}
+
+#[cfg(target_os = "macos")]
+fn configure_live_resize_view(window: &winit::window::Window) {
+    use objc2_app_kit::{NSView, NSViewLayerContentsPlacement, NSViewLayerContentsRedrawPolicy};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Ok(RawWindowHandle::AppKit(handle)) = window.window_handle().map(|handle| handle.as_raw())
+    else {
+        return;
+    };
+    // SAFETY: winit owns this view and provides an AppKit handle only on the main thread.
+    unsafe {
+        let view = handle.ns_view.cast::<NSView>().as_ref();
+        view.setLayerContentsPlacement(NSViewLayerContentsPlacement::TopLeft);
+        view.setLayerContentsRedrawPolicy(
+            NSViewLayerContentsRedrawPolicy::NSViewLayerContentsRedrawDuringViewResize,
+        );
+    }
+}
+
+/// Puts a window at the bottom of the Z order without activating it (Windows only).
+#[cfg(target_os = "windows")]
+fn send_window_to_back(window: &winit::window::Window) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HWND_BOTTOM, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+    };
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Ok(RawWindowHandle::Win32(handle)) = window.window_handle().map(|handle| handle.as_raw())
+    else {
+        return;
+    };
+    let hwnd = windows::Win32::Foundation::HWND(handle.hwnd.get() as *mut _);
+    if let Err(error) = unsafe {
+        SetWindowPos(
+            hwnd,
+            Some(HWND_BOTTOM),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+    } {
+        log::warn!("Could not send the window behind the others: {error}");
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn send_window_to_back(_window: &winit::window::Window) {}
+
+/// Where [`offscreen_windows`] puts a window: left of any desktop.
+pub(crate) const OFFSCREEN_X: f64 = -20000.0;
+
+fn with_active_context<R>(
+    active_context: &ActiveContext,
+    f: impl FnOnce(&ActiveEventLoop, &mut AppState) -> R,
+) -> Option<R> {
+    let (loop_ptr, app_ptr) = active_context.get()?;
+    // SAFETY: We strictly manage these pointers during winit callbacks
+    unsafe { Some(f(&*loop_ptr, &mut *app_ptr)) }
 }
 
 pub(crate) struct CrossPlatform {
     background_executor: BackgroundExecutor,
     foreground_executor: ForegroundExecutor,
     text_system: Arc<CosmicTextSystem>,
-    /// GPUI-3D : contexte du backend de rendu ; vide en headless, sans backend compilé,
-    /// ou en wasm tant que l'initialisation asynchrone n'a pas abouti.
-    gpu: Arc<std::sync::OnceLock<GpuContext>>,
-    #[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
-    backend: Option<RendererBackend>,
+    wgpu_context: ContextSlot,
+    /// Why the slot was left empty at the start.
+    gpu_error: Option<String>,
+    wgpu_options: WgpuOptions,
     main_rx: PriorityQueueReceiver<RunnableVariant>,
     event_loop: Cell<Option<winit::event_loop::EventLoop<CrossEvent>>>,
     event_loop_proxy: winit::event_loop::EventLoopProxy<CrossEvent>,
     callbacks: Rc<PlatformCallbacks>,
+    #[cfg(target_os = "macos")]
+    _open_urls_handler: super::macos_open_urls::OpenUrlsHandler,
     menus: RefCell<Option<Vec<crate::OwnedMenu>>>,
     dock_menu: RefCell<Vec<crate::OwnedMenuItem>>,
+    #[cfg(not(any(target_family = "wasm", gpui_mobile)))]
+    clipboard: Option<ClipboardContext>,
+    /// GPUI-3D: copies stay inside the app on a phone.
+    #[cfg(gpui_mobile)]
+    clipboard: RefCell<Option<crate::ClipboardItem>>,
     #[cfg(not(target_family = "wasm"))]
-    single_instance: RefCell<Option<SingleInstanceRuntime>>,
+    single_instance: RefCell<Option<SingleInstance>>,
+    active_context: ActiveContext,
+    /// Every window's renderer and swapchain (inline driver).
+    compositor: Compositor,
+}
+
+#[cfg(not(any(target_family = "wasm", gpui_mobile)))]
+fn system_clipboard_contents(item: &crate::ClipboardItem) -> Option<Vec<ClipboardContent>> {
+    let mut contents = Vec::new();
+    if let Some(text) = item.text() {
+        contents.push(ClipboardContent::Text(text));
+    }
+    for entry in item.entries() {
+        match entry {
+            crate::ClipboardEntry::Image(image) => match RustImageData::from_bytes(image.bytes()) {
+                Ok(image) => contents.push(ClipboardContent::Image(image)),
+                Err(error) => log::warn!("failed to decode clipboard image: {error}"),
+            },
+            crate::ClipboardEntry::Custom { format, data } => contents.push(
+                ClipboardContent::Other(format.native_name().to_owned(), data.clone()),
+            ),
+            _ => {}
+        }
+    }
+    (!contents.is_empty()).then_some(contents)
+}
+
+#[cfg(not(any(target_family = "wasm", gpui_mobile)))]
+fn clipboard_item_from_contents(
+    contents: Vec<ClipboardContent>,
+    formats: &[crate::ClipboardFormat],
+) -> Option<crate::ClipboardItem> {
+    let entries = contents
+        .into_iter()
+        .filter_map(|content| match content {
+            ClipboardContent::Text(text) => Some(crate::ClipboardEntry::String(text.into())),
+            ClipboardContent::Image(image) => match image.to_png() {
+                Ok(png) => Some(crate::ClipboardEntry::Image(crate::Image::from_bytes(
+                    crate::ImageFormat::Png,
+                    png.get_bytes().to_vec(),
+                ))),
+                Err(error) => {
+                    log::warn!("failed to encode clipboard image: {error}");
+                    None
+                }
+            },
+            ClipboardContent::Other(name, data) => formats
+                .iter()
+                .find(|format| format.native_name() == name)
+                .map(|format| crate::ClipboardEntry::Custom {
+                    format: *format,
+                    data,
+                }),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    (!entries.is_empty()).then_some(crate::ClipboardItem { entries })
 }
 
 #[derive(Default)]
 struct PlatformCallbacks {
     on_open_urls: Cell<Option<Box<dyn FnMut(Vec<String>)>>>,
+    #[cfg(target_os = "macos")]
+    pending_open_urls: RefCell<Vec<String>>,
     on_quit: Cell<Option<Box<dyn FnMut()>>>,
     on_reopen: Cell<Option<Box<dyn FnMut()>>>,
     on_app_menu_action: Cell<Option<Box<dyn FnMut(&dyn crate::Action)>>>,
@@ -94,33 +252,60 @@ struct PlatformCallbacks {
     on_validate_app_menu_command: Cell<Option<Box<dyn FnMut(&dyn crate::Action) -> bool>>>,
 }
 
+/// Static span name for a window event, so the loop can attribute time per kind.
+fn window_event_span_name(event: &winit::event::WindowEvent) -> &'static str {
+    use winit::event::WindowEvent as E;
+    match event {
+        E::RedrawRequested => "Main: WindowEvent::RedrawRequested",
+        E::CursorMoved { .. } => "Main: WindowEvent::CursorMoved",
+        E::MouseInput { .. } => "Main: WindowEvent::MouseInput",
+        E::MouseWheel { .. } => "Main: WindowEvent::MouseWheel",
+        E::KeyboardInput { .. } => "Main: WindowEvent::KeyboardInput",
+        E::ModifiersChanged(_) => "Main: WindowEvent::ModifiersChanged",
+        E::Resized(_) => "Main: WindowEvent::Resized",
+        E::Moved(_) => "Main: WindowEvent::Moved",
+        E::Focused(_) => "Main: WindowEvent::Focused",
+        E::CursorEntered { .. } => "Main: WindowEvent::CursorEntered",
+        E::CursorLeft { .. } => "Main: WindowEvent::CursorLeft",
+        E::ScaleFactorChanged { .. } => "Main: WindowEvent::ScaleFactorChanged",
+        E::Ime(_) => "Main: WindowEvent::Ime",
+        E::CloseRequested => "Main: WindowEvent::CloseRequested",
+        _ => "Main: WindowEvent::other",
+    }
+}
+
 struct AppState {
+    #[cfg(gpui_mobile)]
+    touch: super::touch::TouchMouse,
+    #[cfg(target_os = "macos")]
+    launched: bool,
     windows: FxHashMap<winit::window::WindowId, CrossWindow>,
     window_handles: FxHashMap<winit::window::WindowId, crate::AnyWindowHandle>,
     on_finish_launching: Cell<Option<Box<dyn 'static + FnOnce()>>>,
     callbacks: Rc<PlatformCallbacks>,
     main_rx: PriorityQueueReceiver<RunnableVariant>,
     current_modifiers: Modifiers,
+    modifier_sides: ModifierSides,
     pressed_button: Option<MouseButton>,
     click_state: ClickState,
     active_window_id: Cell<Option<winit::window::WindowId>>,
     hovered_window_id: Cell<Option<winit::window::WindowId>>,
     hovered_external_paths: Vec<PathBuf>,
-    pending_releases:
-        FxHashMap<winit::window::WindowId, HashSet<MouseButton>>,
-    #[cfg(target_family = "wasm")]
-    wgpu_context: Arc<std::sync::OnceLock<GpuContext>>,
-    #[cfg(target_family = "wasm")]
-    wgpu_options: crate::WgpuOptions,
+    active_context: ActiveContext,
+    /// Open span covering the time the event loop is blocked in the OS waiting
+    /// for its next event (from the end of `about_to_wait` to `new_events`).
+    idle_scope: Option<Box<dyn Send>>,
+    pending_releases: FxHashMap<winit::window::WindowId, HashSet<MouseButton>>,
+    wgpu_context: ContextSlot,
+    wgpu_options: WgpuOptions,
+    /// Something ran since the last `about_to_wait`.
+    ran_since_wait: bool,
+    /// When a replacement for a lost device was last tried and failed.
+    #[cfg(not(target_family = "wasm"))]
+    last_device_attempt: Option<Instant>,
     #[cfg(target_family = "wasm")]
     proxy: winit::event_loop::EventLoopProxy<CrossEvent>,
-}
-
-#[cfg(not(target_family = "wasm"))]
-struct SingleInstanceRuntime {
-    lock_path: PathBuf,
-    stop: Arc<AtomicBool>,
-    listener_thread: Option<thread::JoinHandle<()>>,
+    compositor: Compositor,
 }
 
 struct ClickState {
@@ -131,54 +316,78 @@ struct ClickState {
 }
 
 impl CrossPlatform {
-    pub fn new(backend: Option<RendererBackend>) -> Result<Self> {
-        Self::new_impl(false, backend)
+    pub fn new(wgpu_options: WgpuOptions, locale: Option<String>) -> Result<Self> {
+        Self::new_impl(false, wgpu_options, locale)
     }
 
-    pub fn new_headless(backend: Option<RendererBackend>) -> Result<Self> {
-        Self::new_impl(true, backend)
+    pub fn new_headless(wgpu_options: WgpuOptions, locale: Option<String>) -> Result<Self> {
+        Self::new_impl(true, wgpu_options, locale)
     }
 
-    fn new_impl(headless: bool, backend: Option<RendererBackend>) -> Result<Self> {
-        let gpu = Arc::new(std::sync::OnceLock::new());
-        if let (false, Some(backend)) = (headless, &backend) {
-            // On WASM, WgpuContext::new returns an error (needs async init).
-            // The OnceLock stays empty; run() will fill it via spawn_local.
-            #[cfg(target_family = "wasm")]
-            if let Ok(context) = GpuContext::new(backend) {
-                gpu.set(context).ok();
-            }
-            // Natif : un backend demandé qui ne démarre pas est une erreur, pas une app sans fenêtre.
-            #[cfg(not(target_family = "wasm"))]
-            gpu.set(GpuContext::new(backend)?).ok();
-        }
+    fn new_impl(headless: bool, wgpu_options: WgpuOptions, locale: Option<String>) -> Result<Self> {
+        // On WASM the context needs an async init: the slot stays empty and
+        // run() fills it.
+        #[cfg(target_family = "wasm")]
+        let (wgpu_context, gpu_error) = (ContextSlot::default(), None);
+        #[cfg(not(target_family = "wasm"))]
+        let (wgpu_context, gpu_error) = if headless {
+            (ContextSlot::default(), None)
+        } else {
+            ContextSlot::open(&wgpu_options)
+        };
 
         let (main_tx, main_rx) = PriorityQueueReceiver::new();
-        let mut event_loop =
-            winit::event_loop::EventLoop::<CrossEvent>::with_user_event().build()?;
+        #[cfg(not(any(target_family = "wasm", gpui_mobile)))]
+        let clipboard = match ClipboardContext::new() {
+            Ok(clipboard) => Some(clipboard),
+            Err(error) => {
+                log::warn!("failed to initialize custom-format clipboard support: {error}");
+                None
+            }
+        };
+        let mut event_loop_builder = winit::event_loop::EventLoop::<CrossEvent>::with_user_event();
+        #[cfg(target_os = "android")]
+        super::mobile::with_android_app(&mut event_loop_builder)?;
+        let mut event_loop = event_loop_builder.build()?;
         event_loop.set_control_flow(winit::event_loop::ControlFlow::Poll);
         let event_loop_proxy = event_loop.create_proxy();
+        #[cfg(target_os = "macos")]
+        let open_urls_handler = super::macos_open_urls::OpenUrlsHandler::new(event_loop_proxy.clone())?;
 
         let dispatcher = Arc::new(Dispatcher::new(main_tx, event_loop_proxy.clone()));
         let background_executor = BackgroundExecutor::new(dispatcher.clone());
-        let foreground_executor = ForegroundExecutor::new(dispatcher.clone());
+        let foreground_executor = ForegroundExecutor::new(dispatcher);
 
-        let text_system = Arc::new(CosmicTextSystem::new());
+        let text_system = Arc::new(CosmicTextSystem::with_locale(locale));
+        let compositor = if headless {
+            Compositor::default()
+        } else {
+            Compositor::new(&event_loop_proxy)
+        };
 
         Ok(Self {
             background_executor,
             foreground_executor,
             text_system,
-            gpu,
-            backend,
+            wgpu_context,
+            gpu_error,
+            wgpu_options,
             main_rx,
             event_loop: Cell::new(Some(event_loop)),
             event_loop_proxy,
             callbacks: Rc::new(PlatformCallbacks::default()),
+            #[cfg(target_os = "macos")]
+            _open_urls_handler: open_urls_handler,
             menus: RefCell::new(None),
             dock_menu: RefCell::new(Vec::new()),
+            #[cfg(not(any(target_family = "wasm", gpui_mobile)))]
+            clipboard,
+            #[cfg(gpui_mobile)]
+            clipboard: RefCell::default(),
             #[cfg(not(target_family = "wasm"))]
             single_instance: RefCell::new(None),
+            active_context: Rc::new(Cell::new(None)),
+            compositor,
         })
     }
 
@@ -188,14 +397,17 @@ impl CrossPlatform {
             return Ok(());
         }
 
-        let lock_path = single_instance_lock_path(app_id);
-        match acquire_single_instance_lock(&lock_path, self.event_loop_proxy.clone()) {
-            Ok(runtime) => {
-                self.single_instance.borrow_mut().replace(runtime);
-                Ok(())
+        let proxy = self.event_loop_proxy.clone();
+        let instance = SingleInstance::acquire(app_id, move || {
+            if proxy
+                .send_event(CrossEvent::SingleInstanceActivated)
+                .is_err()
+            {
+                log::warn!("another instance was launched after the event loop ended");
             }
-            Err(err) => Err(err),
-        }
+        })?;
+        self.single_instance.borrow_mut().replace(instance);
+        Ok(())
     }
 
     #[cfg(target_family = "wasm")]
@@ -204,120 +416,11 @@ impl CrossPlatform {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
-fn single_instance_lock_path(app_id: &str) -> PathBuf {
-    let app_hash = seahash::hash(app_id.as_bytes());
-    std::env::temp_dir().join(format!("gpui-single-instance-{app_hash:016x}.lock"))
-}
-
-#[cfg(not(target_family = "wasm"))]
-fn acquire_single_instance_lock(
-    lock_path: &PathBuf,
-    event_loop_proxy: winit::event_loop::EventLoopProxy<
-        crate::platform::cross::dispatcher::CrossEvent,
-    >,
-) -> Result<SingleInstanceRuntime> {
-    let mut retried = false;
-
-    loop {
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(lock_path)
-        {
-            Ok(mut lock_file) => {
-                let listener = TcpListener::bind(("127.0.0.1", 0))?;
-                let port = listener.local_addr()?.port();
-                writeln!(lock_file, "{port}")?;
-
-                listener.set_nonblocking(true)?;
-                let stop = Arc::new(AtomicBool::new(false));
-                let thread_stop = stop.clone();
-                let thread_proxy = event_loop_proxy.clone();
-                let thread_lock_path = lock_path.clone();
-                let listener_thread = thread::spawn(move || {
-                    while !thread_stop.load(Ordering::SeqCst) {
-                        match listener.accept() {
-                            Ok((mut stream, _)) => {
-                                let mut buffer = [0u8; 16];
-                                let _ = stream.read(&mut buffer);
-                                let _ = thread_proxy.send_event(
-                                    crate::platform::cross::dispatcher::CrossEvent::SingleInstanceActivated,
-                                );
-                            }
-                            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                                thread::sleep(Duration::from_millis(50));
-                            }
-                            Err(err) => {
-                                log::error!(
-                                    "single-instance listener stopped for {:?}: {err:?}",
-                                    thread_lock_path
-                                );
-                                break;
-                            }
-                        }
-                    }
-                });
-
-                return Ok(SingleInstanceRuntime {
-                    lock_path: lock_path.clone(),
-                    stop,
-                    listener_thread: Some(listener_thread),
-                });
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                match notify_existing_single_instance(lock_path) {
-                    Ok(()) => return Err(anyhow::anyhow!("another instance is already running")),
-                    Err(notify_err) if !retried => {
-                        retried = true;
-                        if let Err(remove_err) = fs::remove_file(lock_path) {
-                            log::warn!(
-                                "failed to remove stale single-instance lock {:?}: {remove_err:?}",
-                                lock_path
-                            );
-                            return Err(anyhow::anyhow!("another instance is already running"));
-                        }
-                        log::warn!(
-                            "recovering stale single-instance lock {:?}: {notify_err:?}",
-                            lock_path
-                        );
-                        continue;
-                    }
-                    Err(notify_err) => {
-                        return Err(anyhow::anyhow!(
-                            "failed to contact running instance for {:?}: {notify_err:?}",
-                            lock_path
-                        ));
-                    }
-                }
-            }
-            Err(err) => return Err(err.into()),
-        }
-    }
-}
-
-#[cfg(not(target_family = "wasm"))]
-fn notify_existing_single_instance(lock_path: &PathBuf) -> Result<()> {
-    let port_text = fs::read_to_string(lock_path)?;
-    let port: u16 = port_text.trim().parse()?;
-    let mut stream = TcpStream::connect(("127.0.0.1", port))?;
-    stream.write_all(b"activate")?;
-    stream.flush()?;
-    Ok(())
-}
-
-#[cfg(not(target_family = "wasm"))]
-impl Drop for SingleInstanceRuntime {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(listener_thread) = self.listener_thread.take() {
-            let _ = listener_thread.join();
-        }
-        let _ = fs::remove_file(&self.lock_path);
-    }
-}
-
 impl Platform for CrossPlatform {
+    fn gpu_error(&self) -> Option<String> {
+        self.gpu_error.clone()
+    }
+
     fn background_executor(&self) -> BackgroundExecutor {
         self.background_executor.clone()
     }
@@ -343,6 +446,7 @@ impl Platform for CrossPlatform {
             callbacks: self.callbacks.clone(),
             main_rx: self.main_rx.clone(),
             current_modifiers: Modifiers::default(),
+            modifier_sides: ModifierSides::default(),
             pressed_button: None,
             click_state: ClickState {
                 last_button: MouseButton::Left,
@@ -354,22 +458,28 @@ impl Platform for CrossPlatform {
             hovered_window_id: Cell::new(None),
             hovered_external_paths: Vec::new(),
             pending_releases: FxHashMap::default(),
-            wgpu_context: self.gpu.clone(),
-            wgpu_options: match &self.backend {
-                Some(RendererBackend::Wgpu(options)) => options.clone(),
-                _ => crate::WgpuOptions::default(),
-            },
+            active_context: self.active_context.clone(),
+            idle_scope: None,
+            ran_since_wait: false,
+            wgpu_context: self.wgpu_context.clone(),
+            wgpu_options: self.wgpu_options.clone(),
             proxy: self.event_loop_proxy.clone(),
+            compositor: self.compositor.clone(),
         };
 
         #[cfg(not(target_family = "wasm"))]
         let mut app_state = AppState {
+            #[cfg(target_os = "macos")]
+            launched: false,
+            #[cfg(gpui_mobile)]
+            touch: Default::default(),
             windows: Default::default(),
             window_handles: Default::default(),
             on_finish_launching: Cell::new(Some(on_finish_launching)),
             callbacks: self.callbacks.clone(),
             main_rx: self.main_rx.clone(),
             current_modifiers: Modifiers::default(),
+            modifier_sides: ModifierSides::default(),
             pressed_button: None,
             click_state: ClickState {
                 last_button: MouseButton::Left,
@@ -381,6 +491,13 @@ impl Platform for CrossPlatform {
             hovered_window_id: Cell::new(None),
             hovered_external_paths: Vec::new(),
             pending_releases: FxHashMap::default(),
+            active_context: self.active_context.clone(),
+            idle_scope: None,
+            ran_since_wait: false,
+            wgpu_context: self.wgpu_context.clone(),
+            wgpu_options: self.wgpu_options.clone(),
+            last_device_attempt: None,
+            compositor: self.compositor.clone(),
         };
 
         #[cfg(target_family = "wasm")]
@@ -399,7 +516,7 @@ impl Platform for CrossPlatform {
         // NOTE(mdeand): The event loop will exit when all windows are closed and there are no
         // NOTE(mdeand): more events to process. For an explicit quit, we rely on winit's exit
         // NOTE(mdeand): mechanism via the ActiveEventLoop.
-        with_active_context(|event_loop, _| {
+        with_active_context(&self.active_context, |event_loop, _| {
             event_loop.exit();
         });
     }
@@ -419,7 +536,12 @@ impl Platform for CrossPlatform {
 
         let mut command = std::process::Command::new(&binary_path);
         command.args(std::env::args_os().skip(1));
-        if let Err(err) = command.spawn() {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "nothing is left to block: the app quits right after"
+        )]
+        let spawned = command.spawn();
+        if let Err(err) = spawned {
             log::error!("failed to restart app with executable {binary_path:?}: {err:?}");
             return;
         }
@@ -433,8 +555,11 @@ impl Platform for CrossPlatform {
     }
 
     fn activate(&self, ignoring_other_apps: bool) {
+        if quiet_windows() {
+            return;
+        }
         activate_native_app(ignoring_other_apps);
-        with_active_context(|_, app_state| {
+        with_active_context(&self.active_context, |_, app_state| {
             for window in app_state.windows.values() {
                 window.window().set_visible(true);
             }
@@ -454,7 +579,7 @@ impl Platform for CrossPlatform {
 
     fn hide(&self) {
         hide_native_app();
-        with_active_context(|_, app_state| {
+        with_active_context(&self.active_context, |_, app_state| {
             for window in app_state.windows.values() {
                 window.window().set_visible(false);
             }
@@ -470,11 +595,14 @@ impl Platform for CrossPlatform {
     }
 
     fn displays(&self) -> Vec<Rc<dyn crate::PlatformDisplay>> {
-        with_active_context(|event_loop, _| collect_displays(event_loop).0).unwrap_or_default()
+        with_active_context(&self.active_context, |event_loop, _| {
+            collect_displays(event_loop).0
+        })
+        .unwrap_or_default()
     }
 
     fn primary_display(&self) -> Option<Rc<dyn crate::PlatformDisplay>> {
-        with_active_context(|event_loop, _| {
+        with_active_context(&self.active_context, |event_loop, _| {
             let (displays, primary_id) = collect_displays(event_loop);
             primary_id.and_then(|primary_id| {
                 displays
@@ -486,7 +614,7 @@ impl Platform for CrossPlatform {
     }
 
     fn active_window(&self) -> Option<crate::AnyWindowHandle> {
-        with_active_context(|_, app_state| {
+        with_active_context(&self.active_context, |_, app_state| {
             app_state
                 .active_window_id
                 .get()
@@ -500,14 +628,15 @@ impl Platform for CrossPlatform {
         handle: crate::AnyWindowHandle,
         options: crate::WindowParams,
     ) -> anyhow::Result<Box<dyn crate::PlatformWindow>> {
-        let gpu = self.gpu.get().cloned().ok_or_else(|| {
-            anyhow::anyhow!(
-                "aucun backend de rendu actif : compiler gpui-ce avec une feature de rendu                  (wgpu, …) et créer l'app avec Application::new / with_renderer"
-            )
-        })?;
-        let window = CrossWindow::new(gpu, self.event_loop_proxy.clone());
+        let window = CrossWindow::new(
+            self.wgpu_context
+                .get()
+                .context("no graphics device to draw a window with")?,
+            self.event_loop_proxy.clone(),
+            self.compositor.clone(),
+        );
 
-        let success = with_active_context(|event_loop, app_state| {
+        with_active_context(&self.active_context, |event_loop, app_state| -> Result<()> {
             let bounds = options.bounds;
             let use_client_decorations = matches!(
                 options.window_decorations,
@@ -534,7 +663,10 @@ impl Platform for CrossPlatform {
                 )
                 .with_decorations(!use_client_decorations)
                 .with_resizable(options.is_resizable)
-                .with_visible(options.show)
+                .with_visible(
+                    !cfg!(any(target_os = "macos", target_os = "linux", target_os = "windows"))
+                        && options.show,
+                )
                 .with_position(winit::dpi::LogicalPosition::new(
                     window_origin.x.0 as f64,
                     window_origin.y.0 as f64,
@@ -544,6 +676,14 @@ impl Platform for CrossPlatform {
                     bounds.size.height.0 as f64,
                 ));
 
+            // GPUI-3D: a phone's window is the screen. Asked for a size, iOS would give it
+            // that size, past the edge or short of it.
+            #[cfg(gpui_mobile)]
+            {
+                attributes.inner_size = None;
+                attributes.position = None;
+            }
+
             if let Some(min_size) = options.window_min_size {
                 attributes = attributes.with_min_inner_size(winit::dpi::LogicalSize::new(
                     min_size.width.0 as f64,
@@ -552,22 +692,22 @@ impl Platform for CrossPlatform {
             }
 
             // Set the window/application icon when one is provided.
-            // `with_window_icon` only sends WM_SETICON(ICON_SMALL) on Windows
-            // (titlebar + alt-tab) — the taskbar reads ICON_BIG, which winit
-            // only sets via the separate `with_taskbar_icon` (constaté
-            // 2026-09-07 : icone de classe/ICON_BIG a 0 en WM_GETICON malgre
-            // `with_window_icon`). On macOS, winit only sets the
-            // minimised-window thumbnail; we explicitly call
-            // `NSApp setApplicationIconImage:` below.
+            // On Windows this controls the titlebar + taskbar icon.
+            // On macOS, winit only sets the minimised-window thumbnail;
+            // we explicitly call `NSApp setApplicationIconImage:` below.
+            if offscreen_windows() {
+                let offscreen =
+                    winit::dpi::LogicalPosition::new(OFFSCREEN_X, window_origin.y.0 as f64);
+                attributes = attributes.with_active(false).with_position(offscreen);
+            } else if background_windows() {
+                // Created hidden, sent to the back, then shown: winit's first show of a window
+                // created inactive is SW_SHOWNOACTIVATE, so it never comes in front.
+                attributes = attributes.with_active(false).with_visible(false);
+            }
+
             if let Some(ref icon) = options.app_icon {
                 match winit::window::Icon::from_rgba(icon.rgba.clone(), icon.width, icon.height) {
-                    Ok(winit_icon) => {
-                        attributes = attributes.with_window_icon(Some(winit_icon.clone()));
-                        #[cfg(target_os = "windows")]
-                        {
-                            attributes = attributes.with_taskbar_icon(Some(winit_icon));
-                        }
-                    }
+                    Ok(winit_icon) => attributes = attributes.with_window_icon(Some(winit_icon)),
                     Err(err) => log::warn!("Failed to set window icon: {err}"),
                 }
             }
@@ -606,22 +746,47 @@ impl Platform for CrossPlatform {
 
             let winit_window = event_loop
                 .create_window(attributes)
-                .expect("Failed to create window");
+                .context("the system refused to create a window")?;
+            #[cfg(target_os = "macos")]
+            configure_live_resize_view(&winit_window);
             let window_id = winit_window.id();
 
-            window.initialize(winit_window);
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+            window.0.accessibility.replace(Some(accesskit_winit::Adapter::with_event_loop_proxy(
+                event_loop, &winit_window, self.event_loop_proxy.clone(),
+            )));
+            // The GPU was chosen before there was a window to present to. Only
+            // the first window can move everything to another one.
+            #[cfg(not(target_family = "wasm"))]
+            if app_state.windows.is_empty()
+                && let Some(context) = self.wgpu_context.get()
+                && let Some(replacement) =
+                    presentable_context(&context, &self.wgpu_options, &winit_window)
+            {
+                self.wgpu_context.set(replacement.clone());
+                window.use_context(replacement);
+            }
+            window.initialize(winit_window)?;
             app_state.windows.insert(window_id, window.clone());
             app_state.window_handles.insert(window_id, handle);
-            if options.focus {
+            if background_windows() && !offscreen_windows() {
+                send_window_to_back(window.window());
+                if options.show {
+                    window.window().set_visible(true);
+                    send_window_to_back(window.window());
+                }
+            }
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+            if options.show && (!background_windows() || offscreen_windows()) {
+                window.window().set_visible(true);
+            }
+            if options.focus && !quiet_windows() {
                 window.window().focus_window();
             }
             window.window().request_redraw();
+            Ok(())
         })
-        .is_some();
-
-        if !success {
-            anyhow::bail!("open_window called outside of main thread event loop");
-        }
+        .context("open_window called outside of main thread event loop")??;
 
         Ok(Box::new(window))
     }
@@ -631,7 +796,7 @@ impl Platform for CrossPlatform {
     }
 
     fn open_url(&self, url: &str) {
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(not(any(target_family = "wasm", gpui_mobile)))]
         if let Err(err) = ::open::that_detached(url) {
             log::error!("failed to open_url {url:?}: {err:?}");
         }
@@ -639,6 +804,10 @@ impl Platform for CrossPlatform {
 
     fn on_open_urls(&self, callback: Box<dyn FnMut(Vec<String>)>) {
         self.callbacks.on_open_urls.set(Some(callback));
+        #[cfg(target_os = "macos")]
+        if let Err(error) = self.event_loop_proxy.send_event(CrossEvent::OpenUrls(Vec::new())) {
+            log::error!("failed to queue pending macOS open URLs: {error}");
+        }
     }
 
     fn register_url_scheme(&self, _url: &str) -> crate::Task<anyhow::Result<()>> {
@@ -653,62 +822,62 @@ impl Platform for CrossPlatform {
     ) -> futures::channel::oneshot::Receiver<anyhow::Result<Option<Vec<std::path::PathBuf>>>> {
         let (sender, receiver) = futures::channel::oneshot::channel();
 
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(not(any(target_family = "wasm", gpui_mobile)))]
         {
-        enum PickType {
-            File,
-            Folder,
-        }
-        // rfd does not support picking either/both files and directories. The gpui api is not clear on how various platforms should handle the options.
-        let pick_type = match (options.files, options.directories) {
-            (true, false) => PickType::File,
-            (false, true) => PickType::Folder,
-            _ => {
-                let _ = sender.send(Err(anyhow::anyhow!("CrossPlatform::prompt_for_paths must be configured to select either files or directories. \
-                          Platform does not support neither nor both being configured (must choose exactly one of them).")));
-                return receiver;
+            enum PickType {
+                File,
+                Folder,
             }
-        };
-
-        let mut dialog = rfd::AsyncFileDialog::new();
-
-        // Diverging from gpui implementation, where the prompt is the button. rfd doesnt support this and the gpui doesnt support an explicit title (unlike prompt_for_new_path).
-        // So we hijack the prompt to use it as the title.
-        dialog = match options.prompt {
-            Some(prompt) => dialog.set_title(prompt),
-            None => dialog.set_title(match pick_type {
-                PickType::File => "Open File",
-                PickType::Folder => "Open Folder",
-            }),
-        };
-
-        let task = self.foreground_executor().spawn(async move {
-            let selection = match options.multiple {
-                false => {
-                    let file_handle = match pick_type {
-                        PickType::File => dialog.pick_file().await,
-                        PickType::Folder => dialog.pick_folder().await,
-                    };
-                    file_handle.map(|handle| vec![handle])
-                }
-                true => match pick_type {
-                    PickType::File => dialog.pick_files().await,
-                    PickType::Folder => dialog.pick_folders().await,
-                },
-            };
-            let _ = match selection {
-                None => sender.send(Ok(None)),
-                Some(handles) => {
-                    let paths = handles
-                        .into_iter()
-                        .map(|handle| handle.path().to_owned())
-                        .collect();
-                    sender.send(Ok(Some(paths)))
+            // rfd does not support picking either/both files and directories. The gpui api is not clear on how various platforms should handle the options.
+            let pick_type = match (options.files, options.directories) {
+                (true, false) => PickType::File,
+                (false, true) => PickType::Folder,
+                _ => {
+                    let _ = sender.send(Err(anyhow::anyhow!("CrossPlatform::prompt_for_paths must be configured to select either files or directories. \
+                          Platform does not support neither nor both being configured (must choose exactly one of them).")));
+                    return receiver;
                 }
             };
-        });
-        task.detach();
-        } // #[cfg(not(target_family = "wasm"))]
+
+            let mut dialog = rfd::AsyncFileDialog::new();
+
+            // Diverging from gpui implementation, where the prompt is the button. rfd doesnt support this and the gpui doesnt support an explicit title (unlike prompt_for_new_path).
+            // So we hijack the prompt to use it as the title.
+            dialog = match options.prompt {
+                Some(prompt) => dialog.set_title(prompt),
+                None => dialog.set_title(match pick_type {
+                    PickType::File => "Open File",
+                    PickType::Folder => "Open Folder",
+                }),
+            };
+
+            let task = self.foreground_executor().spawn(async move {
+                let selection = match options.multiple {
+                    false => {
+                        let file_handle = match pick_type {
+                            PickType::File => dialog.pick_file().await,
+                            PickType::Folder => dialog.pick_folder().await,
+                        };
+                        file_handle.map(|handle| vec![handle])
+                    }
+                    true => match pick_type {
+                        PickType::File => dialog.pick_files().await,
+                        PickType::Folder => dialog.pick_folders().await,
+                    },
+                };
+                let _ = match selection {
+                    None => sender.send(Ok(None)),
+                    Some(handles) => {
+                        let paths = handles
+                            .into_iter()
+                            .map(|handle| handle.path().to_owned())
+                            .collect();
+                        sender.send(Ok(Some(paths)))
+                    }
+                };
+            });
+            task.detach();
+        } // #[cfg(not(any(target_family = "wasm", gpui_mobile)))]
 
         receiver
     }
@@ -720,20 +889,20 @@ impl Platform for CrossPlatform {
     ) -> futures::channel::oneshot::Receiver<anyhow::Result<Option<std::path::PathBuf>>> {
         let (sender, receiver) = futures::channel::oneshot::channel();
 
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(not(any(target_family = "wasm", gpui_mobile)))]
         {
-        let mut dialog = rfd::AsyncFileDialog::new();
-        dialog = dialog.set_title("Save File");
-        dialog = dialog.set_directory(directory);
-        if let Some(file_name) = suggested_name {
-            dialog = dialog.set_file_name(file_name);
-        }
-        let task = self.foreground_executor().spawn(async move {
-            let selection = dialog.save_file().await;
-            let path = selection.map(|handle| handle.path().to_owned());
-            let _ = sender.send(Ok(path));
-        });
-        task.detach();
+            let mut dialog = rfd::AsyncFileDialog::new();
+            dialog = dialog.set_title("Save File");
+            dialog = dialog.set_directory(directory);
+            if let Some(file_name) = suggested_name {
+                dialog = dialog.set_file_name(file_name);
+            }
+            let task = self.foreground_executor().spawn(async move {
+                let selection = dialog.save_file().await;
+                let path = selection.map(|handle| handle.path().to_owned());
+                let _ = sender.send(Ok(path));
+            });
+            task.detach();
         }
 
         receiver
@@ -745,7 +914,7 @@ impl Platform for CrossPlatform {
     }
 
     fn reveal_path(&self, path: &std::path::Path) {
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(not(any(target_family = "wasm", gpui_mobile)))]
         if let Err(err) = opener::reveal(path) {
             let fallback_path = if path.is_file() {
                 path.parent().unwrap_or(path)
@@ -765,7 +934,7 @@ impl Platform for CrossPlatform {
     }
 
     fn open_with_system(&self, path: &std::path::Path) {
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(not(any(target_family = "wasm", gpui_mobile)))]
         if let Err(err) = ::open::that_detached(path) {
             log::error!("failed to open_with_system {path:?}: {err:?}");
         }
@@ -863,7 +1032,7 @@ impl Platform for CrossPlatform {
             crate::CursorStyle::ContextualMenu => CursorIcon::ContextMenu,
             crate::CursorStyle::OperationNotAllowed => CursorIcon::NotAllowed,
             crate::CursorStyle::None => {
-                with_active_context(|_, app_state| {
+                with_active_context(&self.active_context, |_, app_state| {
                     if let Some(wid) = app_state.hovered_window_id.get() {
                         if let Some(window) = app_state.windows.get(&wid) {
                             window.window().set_cursor_visible(false);
@@ -873,7 +1042,7 @@ impl Platform for CrossPlatform {
                 return;
             }
         };
-        with_active_context(|_, app_state| {
+        with_active_context(&self.active_context, |_, app_state| {
             if let Some(wid) = app_state.hovered_window_id.get() {
                 if let Some(window) = app_state.windows.get(&wid) {
                     window.window().set_cursor_visible(true);
@@ -893,33 +1062,132 @@ impl Platform for CrossPlatform {
     }
 
     fn write_to_clipboard(&self, item: crate::ClipboardItem) {
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(gpui_mobile)]
+        self.clipboard.replace(Some(item));
+        #[cfg(not(any(target_family = "wasm", gpui_mobile)))]
         {
-        let Some(text) = item.text() else {
-            log::warn!("write_to_clipboard currently supports text entries only on this platform");
-            return;
-        };
+            let Some(contents) = system_clipboard_contents(&item) else {
+                log::warn!(
+                    "clipboard item contains no supported representations"
+                );
+                return;
+            };
+            if let Some(clipboard) = &self.clipboard {
+                match clipboard.set(contents) {
+                    Ok(()) => {
+                        // clipboard-rs does not check NSPasteboardItem::setData's
+                        // return value, so verify that custom representations survived.
+                        #[cfg(target_os = "macos")]
+                        for entry in item.entries() {
+                            if let crate::ClipboardEntry::Custom { format, data } = entry {
+                                match clipboard.get_buffer(format.native_name()) {
+                                    Ok(stored) if stored.as_slice() == data.as_slice() => {}
+                                    Ok(_) => log::warn!(
+                                        "clipboard data changed during write for {}",
+                                        format.native_name()
+                                    ),
+                                    Err(error) => log::warn!(
+                                        "clipboard data was not preserved during write for {}: {error}",
+                                        format.native_name(),
+                                    ),
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    Err(error) => {
+                        log::warn!(
+                            "failed to write clipboard contents; falling back to plain text: {error}"
+                        );
+                    }
+                }
+            }
+            let Some(text) = item.text() else {
+                log::warn!(
+                    "cannot write clipboard images or custom data without native clipboard support"
+                );
+                return;
+            };
 
-        match Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text)) {
-            Ok(()) => {}
-            Err(error) => log::warn!("failed to write to clipboard: {error}"),
-        }
+            #[cfg(target_os = "linux")]
+            std::thread::spawn(move || {
+                use arboard::SetExtLinux as _;
+                let result = (|| -> Result<(), arboard::Error> {
+                    let mut clipboard = ArboardClipboard::new()?;
+                    clipboard.set().wait().text(text)?;
+                    Ok(())
+                })();
+                if let Err(error) = result {
+                    log::warn!("failed to write plain-text clipboard fallback: {error}");
+                }
+            });
+
+            #[cfg(not(target_os = "linux"))]
+            match ArboardClipboard::new().and_then(|mut clipboard| clipboard.set_text(text)) {
+                Ok(()) => {}
+                Err(error) => log::warn!("failed to write plain-text clipboard fallback: {error}"),
+            }
         }
     }
 
-    fn read_from_clipboard(&self) -> Option<crate::ClipboardItem> {
-        #[cfg(not(target_family = "wasm"))]
+    fn read_from_clipboard(
+        &self,
+        _formats: &[crate::ClipboardFormat],
+    ) -> Option<crate::ClipboardItem> {
+        #[cfg(not(any(target_family = "wasm", gpui_mobile)))]
         {
-        match Clipboard::new().and_then(|mut clipboard| clipboard.get_text()) {
-            Ok(text) => Some(crate::ClipboardItem::new_string(text)),
-            Err(error) => {
-                log::warn!("failed to read from clipboard: {error}");
-                None
+            let formats = _formats;
+            if let Some(clipboard) = &self.clipboard {
+                let mut contents = Vec::new();
+                match clipboard.get_text() {
+                    Ok(text) => contents.push(ClipboardContent::Text(text)),
+                    Err(error) => {
+                        // Empty and non-text selections are normal during paste
+                        // availability checks. Custom data may exist without text.
+                        if clipboard.has(ContentFormat::Text) {
+                            log::warn!("failed to read clipboard text: {error}");
+                        }
+                    }
+                }
+                for format in formats {
+                    let name = format.native_name();
+                    if clipboard.has(ContentFormat::Other(name.to_owned())) {
+                        match clipboard.get_buffer(name) {
+                            Ok(data) => {
+                                contents.push(ClipboardContent::Other(name.to_owned(), data))
+                            }
+                            Err(error) => {
+                                log::warn!("failed to read clipboard format {name}: {error}")
+                            }
+                        }
+                    }
+                }
+                if clipboard.has(ContentFormat::Image) {
+                    match clipboard.get_image() {
+                        Ok(image) => contents.push(ClipboardContent::Image(image)),
+                        Err(error) => log::warn!("failed to read clipboard image: {error}"),
+                    }
+                }
+                return clipboard_item_from_contents(contents, formats);
+            }
+
+            match ArboardClipboard::new().and_then(|mut clipboard| clipboard.get_text()) {
+                Ok(text) => Some(crate::ClipboardItem::new_string(text)),
+                Err(arboard::Error::ContentNotAvailable) => None,
+                Err(error) => {
+                    log::warn!("failed to read plain-text clipboard fallback: {error}");
+                    None
+                }
             }
         }
+        #[cfg(gpui_mobile)]
+        {
+            self.clipboard.borrow().clone()
         }
         #[cfg(target_family = "wasm")]
-        { None }
+        {
+            None
+        }
     }
 
     fn write_credentials(
@@ -962,33 +1230,69 @@ impl Platform for CrossPlatform {
 }
 
 impl AppState {
+    /// After a device loss (a driver reset, a removed GPU), make a new
+    /// context and move every window onto it. Until a device can be had --
+    /// the GPU may still be resetting -- this retries once a second and the
+    /// windows draw nothing.
+    #[cfg(not(target_family = "wasm"))]
+    fn recover_lost_device(&mut self) {
+        let Some(context) = self.wgpu_context.get() else {
+            return;
+        };
+        if !context.is_lost()
+            || self
+                .last_device_attempt
+                .is_some_and(|attempt| attempt.elapsed() < DEVICE_RETRY_INTERVAL)
+        {
+            return;
+        }
+        let context = match WgpuContext::new(&self.wgpu_options) {
+            Ok(context) => Arc::new(context),
+            Err(error) => {
+                log::warn!("No GPU device to replace the lost one yet: {error:#}");
+                self.last_device_attempt = Some(Instant::now());
+                return;
+            }
+        };
+        // The new one was chosen without a window too.
+        let context = (self.windows.values().next())
+            .and_then(|window| {
+                presentable_context(&context, &self.wgpu_options, window.window())
+            })
+            .unwrap_or(context);
+        log::info!(
+            "GPU device replaced; rebuilding {} window(s) on it",
+            self.windows.len()
+        );
+        self.last_device_attempt = None;
+        self.wgpu_context.set(context.clone());
+        for window in self.windows.values() {
+            window.rebuild_on(context.clone());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn flush_open_urls(&self) {
+        if !self.launched {
+            return;
+        }
+        if let Some(mut callback) = self.callbacks.on_open_urls.take() {
+            let urls = std::mem::take(&mut *self.callbacks.pending_open_urls.borrow_mut());
+            if !urls.is_empty() {
+                callback(urls);
+            }
+            self.callbacks.on_open_urls.set(Some(callback));
+        }
+    }
+
     fn set_active_context(&mut self, event_loop: &ActiveEventLoop) {
-        ACTIVE_CONTEXT.with(|s| s.set(Some((event_loop as *const _, self as *mut _))));
+        let app_state = self as *mut AppState;
+        self.active_context
+            .set(Some((event_loop as *const _, app_state)));
     }
 
     fn clear_active_context(&self) {
-        ACTIVE_CONTEXT.with(|s| s.set(None));
-    }
-
-    /// Une seule livraison par relâchement PHYSIQUE.
-    ///
-    /// Sur Windows, winit notifie deux fois le même relâchement :
-    /// `WindowEvent::MouseInput` (message fenêtre) et `DeviceEvent::Button`
-    /// (HID brut — jamais supprimé, aucun `device_event_filter` ici). La
-    /// branche device se gardait déjà sur `pressed_button` ; la branche
-    /// fenêtre dépêchait SANS condition. Quand le device arrivait en premier,
-    /// il vidait `pressed_button` et dépêchait, puis la fenêtre dépêchait une
-    /// seconde fois : deux `MouseUp` pour un clic. Un clic droit retirait alors
-    /// deux sommets au lieu d'un (opérateur, 2026-09-19), de façon
-    /// intermittente puisque l'ordre des deux notifications est un aléa
-    /// d'ordonnancement.
-    ///
-    /// Ne pas gager sur `pending_releases` : il n'est alimenté que par le flux
-    /// HID, donc un clic synthétique (`PostMessageW`, harnais de recette)
-    /// n'y a jamais d'entrée et serait purement et simplement avalé. C'est
-    /// aussi pourquoi le harnais ne reproduisait pas le défaut.
-    fn release_should_dispatch(pressed: Option<MouseButton>, released: MouseButton) -> bool {
-        pressed == Some(released)
+        self.active_context.set(None);
     }
 
     fn synthesize_device_mouse_up(
@@ -1008,23 +1312,55 @@ impl AppState {
                 modifiers,
                 click_count: self.click_state.current_count,
             });
-            window.0.state.callbacks.invoke_mut(
-                &window.0.state.callbacks.on_input,
-                |cb| {
+            window
+                .0
+                .state
+                .callbacks
+                .invoke_mut(&window.0.state.callbacks.on_input, |cb| {
                     cb(platform_event.clone());
-                },
-            );
+                });
         }
         self.clear_active_context();
     }
 
+    /// What the threaded compositor asked of the UI thread: redraw a window
+    /// (its frame was taken while it waited, or feedback arrived), give one a
+    /// new renderer, drop released windows. Re-raises a compositor panic.
+    fn service_compositor(&mut self) {
+        let service = self.compositor.service();
+        if service.redraw.is_empty() && service.need_renderer.is_empty() {
+            return;
+        }
+        for window in self.windows.values() {
+            let key = window.0.compositor_key;
+            if service.need_renderer.contains(&key) {
+                window.rebuild_renderer();
+            }
+            if service.redraw.contains(&key) {
+                window.window().request_redraw();
+            }
+        }
+    }
+
     fn drain_main_queue(&mut self) {
+        wgpui_scope!("Main: drain foreground task queue");
         while let Ok(Some(runnable)) = self.main_rx.try_pop() {
             match runnable {
                 RunnableVariant::Compat(runnable) => {
+                    wgpui_scope!("Main: foreground task (untracked spawn site)");
+                    let _ui_work = crate::ui_work::enter(crate::ui_work::UiWork::SpawnedUntracked);
                     runnable.run();
                 }
                 RunnableVariant::Meta(runnable) => {
+                    // Label each task with the `file:line` that spawned it, so
+                    // a slow poll on the UI thread names its owner.
+                    let location = runnable.metadata().location;
+                    let _ui_work = crate::ui_work::enter(crate::ui_work::UiWork::Spawned(location));
+                    wgpui_scope_dyn!(format!(
+                        "Main: foreground task @ {}:{}",
+                        location.file(),
+                        location.line()
+                    ));
                     runnable.run();
                 }
             }
@@ -1033,22 +1369,56 @@ impl AppState {
 }
 
 impl winit::application::ApplicationHandler<CrossEvent> for AppState {
-    fn new_events(&mut self, _event_loop: &ActiveEventLoop, _cause: winit::event::StartCause) {}
+    fn new_events(&mut self, _event_loop: &ActiveEventLoop, _cause: winit::event::StartCause) {
+        // Ends the OS-wait span opened at the end of the previous `about_to_wait`.
+        drop(self.idle_scope.take());
+    }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: CrossEvent) {
+        self.ran_since_wait = true;
+        wgpui_scope!("Main: user_event");
+        let _ui_work = crate::ui_work::enter(crate::ui_work::UiWork::Stage("Main: user_event"));
         #[cfg(target_family = "wasm")]
         web_sys::console::log_1(&"WGPUI: user_event".into());
         self.set_active_context(event_loop);
 
         match event {
+            #[cfg(target_os = "macos")]
+            CrossEvent::OpenUrls(urls) => {
+                self.callbacks.pending_open_urls.borrow_mut().extend(urls);
+                self.flush_open_urls();
+            }
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+            CrossEvent::Accessibility(event) => {
+                if let Some(window) = self.windows.get(&event.window_id) {
+                    let callbacks = &window.0.state.callbacks;
+                    use crate::accessibility::AccessibilityRequest;
+                    let request = match event.window_event {
+                        accesskit_winit::WindowEvent::InitialTreeRequested => {
+                            Some(AccessibilityRequest::InitialTree)
+                        }
+                        accesskit_winit::WindowEvent::ActionRequested(request) => {
+                            Some(AccessibilityRequest::Action(request))
+                        }
+                        accesskit_winit::WindowEvent::AccessibilityDeactivated => None,
+                    };
+                    if let Some(request) = request {
+                        callbacks.invoke_mut(&callbacks.on_accessibility_request, |callback| {
+                            callback(request)
+                        });
+                    }
+                }
+            }
             CrossEvent::WakeUp => {
                 #[cfg(target_family = "wasm")]
                 web_sys::console::log_1(&"WGPUI: WakeUp received".into());
                 // After async WGPU init completes, run the deferred callback
                 // within a valid ActiveEventLoop context.
                 #[cfg(target_family = "wasm")]
-                if self.wgpu_context.as_ref().get().is_some() {
-                    web_sys::console::log_1(&"WGPUI: WGPU ready, calling on_finish_launching".into());
+                if self.wgpu_context.get().is_some() {
+                    web_sys::console::log_1(
+                        &"WGPUI: WGPU ready, calling on_finish_launching".into(),
+                    );
                     if let Some(cb) = self.on_finish_launching.take() {
                         cb();
                     } else if let Some(mut callback) = self.callbacks.on_reopen.take() {
@@ -1078,6 +1448,7 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
                     self.active_window_id.set(None);
                 }
             }
+            CrossEvent::Compositor => self.service_compositor(),
         }
 
         self.clear_active_context();
@@ -1089,9 +1460,11 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
         _device_id: winit::event::DeviceId,
         event: winit::event::DeviceEvent,
     ) {
+        wgpui_scope!("Main: device_event");
         if let winit::event::DeviceEvent::Button { button, state } = event {
             if let Some(mouse_button) = device_button_to_gpui(button) {
-                if std::env::var_os("GPUI_DEBUG_MOUSE").is_some() {
+                self.ran_since_wait = true;
+                if crate::window::debug_mouse() {
                     eprintln!(
                         "[WGPUI] DeviceEvent Button {} {:?} pressed_button={:?}",
                         button, state, self.pressed_button
@@ -1102,10 +1475,8 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
                     winit::event::ElementState::Pressed => {
                         // Synthesize release if a prior press is still pending
                         // (WindowEvent::MouseInput release was not delivered).
-                        let mouse_up_to_synthesize = self
-                            .hovered_window_id
-                            .get()
-                            .and_then(|window_id| {
+                        let mouse_up_to_synthesize =
+                            self.hovered_window_id.get().and_then(|window_id| {
                                 let pending = self.pending_releases.get_mut(&window_id)?;
                                 let removed = pending.remove(&mouse_button);
                                 if pending.is_empty() {
@@ -1131,14 +1502,13 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
                                 if let Some(window) = self.windows.get(&window_id) {
                                     let position = window.0.state.mouse_position.get();
                                     let modifiers = self.current_modifiers;
-                                    let platform_event =
-                                        PlatformInput::MouseDown(MouseDownEvent {
-                                            button: mouse_button,
-                                            position,
-                                            modifiers,
-                                            click_count: 1,
-                                            first_mouse: false,
-                                        });
+                                    let platform_event = PlatformInput::MouseDown(MouseDownEvent {
+                                        button: mouse_button,
+                                        position,
+                                        modifiers,
+                                        click_count: 1,
+                                        first_mouse: false,
+                                    });
                                     window.0.state.callbacks.invoke_mut(
                                         &window.0.state.callbacks.on_input,
                                         |cb| {
@@ -1159,7 +1529,7 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
                                 }
                             }
                         }
-                        if Self::release_should_dispatch(self.pressed_button, mouse_button) {
+                        if self.pressed_button == Some(mouse_button) {
                             self.pressed_button = None;
 
                             // IMPORTANT: set_active_context must be called here so that any
@@ -1193,91 +1563,118 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let _t = crate::render_stats::scope("loop: about_to_wait");
+        // Explicit guard (dropped before the idle span opens below): the idle span
+        // outlives this function, so both being live on the profiler's LIFO
+        // stack at once made their names swap.
+        let about_to_wait_scope = crate::render_stats::external_scope("Main: about_to_wait");
+        let about_to_wait_work =
+            crate::ui_work::enter(crate::ui_work::UiWork::Stage("Main: about_to_wait"));
         self.set_active_context(event_loop);
 
-        { let _q = crate::render_stats::scope("loop: drain_main_queue"); self.drain_main_queue(); }
+        self.drain_main_queue();
+        self.service_compositor();
+        #[cfg(not(target_family = "wasm"))]
+        self.recover_lost_device();
 
-        // Cap the idle poll rate (measured: this loop, unthrottled, drove
-        // `request_redraw()` — and therefore `RedrawRequested` and the whole
-        // draw/present path — at 15,000-30,000Hz while genuinely idle,
-        // pinning a full CPU core for no visual benefit; see
-        // docs/scroll-free-by-default.md §0.-1).
+        // Sleep until an event arrives, unless a window wants a frame. Anything
+        // that could make one want it ran on this thread, inside an event, so
+        // asking here misses nothing.
         //
-        // Setting `ControlFlow::WaitUntil` here is NOT sufficient on its own:
-        // `request_redraw()` wakes the event loop immediately regardless of
-        // the `ControlFlow` value, since a pending redraw is itself an event
-        // — so unconditionally calling it below, as this loop used to,
-        // re-arms itself every single iteration no matter what `ControlFlow`
-        // says afterward. The actual bound has to be on *how often we call
-        // `request_redraw()` at all*, tracked per window in
-        // `last_idle_redraw_requested_at`.
-        //
-        // Input and resize handlers (`window_event`, `WindowEvent::Resized`)
-        // call `request_redraw()` directly, outside this loop, and are
-        // unaffected — they still respond immediately. This only bounds the
-        // idle keep-alive tick (the "present for 1s after last input" grace
-        // window in `window.rs`'s `on_request_frame`), which was riding this
-        // loop at event-loop rate instead of a sane one. Coalescing multiple
-        // `about_to_wait` iterations between actual redraw requests also
-        // means multiple raw `WM_SIZE` messages arriving inside one idle
-        // window now share one relayout instead of one each, since
-        // `Window::bounds_changed`'s dirty flag is idempotent and only the
-        // next *actual* redraw consumes it — see the same doc section for
-        // the measured 11-relayouts-per-resize-gesture finding this also
-        // closes.
-        //
-        // Ce plafond ne borne plus que la phase active : le redraw est
-        // conditionné au prédicat `on_wants_frame` (vue sale ou callback de
-        // trame en attente), et sans preneur la boucle attend un événement.
+        // `request_redraw()` is itself an event: it wakes the loop whatever
+        // `ControlFlow` says. What bounds a window that wants every frame is
+        // how often it is asked to redraw (`last_redraw_requested_at`), which
+        // also folds a burst of resize events into one relayout.
         let now = Instant::now();
-        let mut next_wake: Option<Instant> = None;
-        for window in self.windows.values() {
-            let mut wants = true;
-            window
-                .0
-                .state
-                .callbacks
-                .invoke_mut(&window.0.state.callbacks.on_wants_frame, |cb| wants = cb());
-            // Le prédicat ne voit que l'arbre de vues ; une trame publiée par
-            // un fil de rendu n'y salit rien et attendrait le prochain
-            // événement. `take_new_surface_frame` est un FRONT : consommer le
-            // niveau ferait tourner la boucle en continu pour une surface
-            // enregistrée mais jamais peinte, qui n'est jamais composée.
-            if !wants {
-                wants = window.0.renderer.get().is_some_and(|renderer| {
-                    renderer
-                        .try_borrow()
-                        .is_ok_and(|r| r.take_new_surface_frame())
-                });
+        let mut next_wake = now + IDLE_WAKE_INTERVAL;
+        #[cfg(target_os = "windows")]
+        if !self.hovered_external_paths.is_empty()
+            && let Some(window_id) = self.hovered_window_id.get()
+            && let Some(window) = self.windows.get(&window_id)
+        {
+            // Windows sends no move during a drag from outside: ask for it.
+            next_wake = next_wake.min(now + FRAME_POLL_INTERVAL);
+            self.ran_since_wait = true;
+            let previous_position = window.0.state.mouse_position.get();
+            let position = window.external_drag_position();
+            if position != previous_position {
+                let event = PlatformInput::FileDrop(FileDropEvent::Pending { position });
+                window.0.state.callbacks.invoke_mut(
+                    &window.0.state.callbacks.on_input,
+                    |callback| {
+                        callback(event.clone());
+                    },
+                );
             }
-            if !wants {
+        }
+
+        #[cfg(target_os = "windows")]
+        for window in self.windows.values() {
+            window.dispatch_touchpad(self.current_modifiers);
+            if window.touchpad_active() {
+                self.ran_since_wait = true;
+                next_wake = next_wake.min(now + FRAME_POLL_INTERVAL);
+            }
+        }
+
+        // All of them before any window is asked: one window's watch can make
+        // another want a frame.
+        let ran = std::mem::take(&mut self.ran_since_wait);
+        for window in self.windows.values() {
+            if let Some(again) = window.watch_for_changes(ran) {
+                next_wake = next_wake.min(now + again);
+            }
+        }
+
+        for window in self.windows.values() {
+            if !window.wants_frame() {
                 continue;
             }
-            let last = window.0.state.last_idle_redraw_requested_at.get();
-            if last.is_none_or(|last| now.duration_since(last) >= IDLE_POLL_INTERVAL) {
-                window.0.state.last_idle_redraw_requested_at.set(Some(now));
+            let last_requested_at = &window.0.state.last_redraw_requested_at;
+            let due_at = last_requested_at
+                .get()
+                .map_or(now, |last| last + FRAME_POLL_INTERVAL);
+            // Withholding frame credit alone still wakes the UI at the frame poll rate.
+            let due_at = window.occluded_until().map_or(due_at, |retry| due_at.max(retry));
+            if due_at <= now {
+                last_requested_at.set(Some(now));
+                next_wake = next_wake.min(now + FRAME_POLL_INTERVAL);
+                // Suspected hidden cost: `about_to_wait` totalled ~20% of the UI
+                // thread with no children, and this OS call is the only real work.
+                wgpui_scope!("Main: about_to_wait request_redraw (OS call)");
                 window.window().request_redraw();
-            } else if let Some(last) = last {
-                let at = last + IDLE_POLL_INTERVAL;
-                next_wake = Some(next_wake.map_or(at, |n: Instant| n.min(at)));
+            } else {
+                next_wake = next_wake.min(due_at);
             }
         }
 
         self.clear_active_context();
 
-        // Un `request_redraw()` réveille la boucle de lui-même : le timer ne
-        // sert qu'à la fenêtre qui veut une trame mais reste sous le plafond.
-        match next_wake {
-            Some(at) => event_loop
-                .set_control_flow(winit::event_loop::ControlFlow::WaitUntil(at.into())),
-            None => event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait),
+        event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(next_wake.into()));
+
+        drop(about_to_wait_work);
+        drop(about_to_wait_scope);
+
+        // From here until `new_events` the thread is parked in the OS waiting for
+        // an event or the WaitUntil deadline. Making that visible is what tells
+        // "the UI thread was busy" apart from "the UI thread was asleep".
+        self.idle_scope =
+            crate::render_stats::external_scope("Main: event loop idle (waiting for OS event)");
+    }
+
+    fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        // GPUI-3D: Android takes the native window back. Its swapchain must go first.
+        #[cfg(target_os = "android")]
+        for window in self.windows.values() {
+            window.drop_renderer();
         }
     }
 
-    fn suspended(&mut self, _event_loop: &ActiveEventLoop) {}
-
-    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {}
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // Stop the compositor thread (a bounded wait). It drops every
+        // renderer and swapchain first and hands the windows back to be
+        // dropped here, on their own thread.
+        self.compositor.shutdown();
+    }
 
     fn memory_warning(&mut self, _event_loop: &ActiveEventLoop) {}
 
@@ -1289,10 +1686,10 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
         #[cfg(target_family = "wasm")]
         {
             use wasm_bindgen::JsCast;
-            if self.wgpu_context.as_ref().get().is_none() {
+            if self.wgpu_context.get().is_none() {
                 web_sys::console::log_1(&"WGPUI: WGPU not ready, starting async init".into());
                 // WGPU context not yet initialized — do it asynchronously.
-                // The wgpu_context Arc is shared with CrossPlatform, so once
+                // The wgpu_context slot is shared with CrossPlatform, so once
                 // set here, open_window() on the platform side finds it.
                 let wgpu_ctx = self.wgpu_context.clone();
                 let wgpu_opts = self.wgpu_options.clone();
@@ -1303,12 +1700,14 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
                     let wgpu_ctx = wgpu_ctx.clone();
                     let wgpu_opts_clone = wgpu_opts.clone();
                     move || {
-                        web_sys::console::log_1(&"WGPUI: async WGPU init starting via setTimeout".into());
+                        web_sys::console::log_1(
+                            &"WGPUI: async WGPU init starting via setTimeout".into(),
+                        );
                         wasm_bindgen_futures::spawn_local(async move {
-                            match crate::platform::cross::render_context::WgpuContext::new_async(&wgpu_opts_clone).await {
+                            match WgpuContext::new_async(&wgpu_opts_clone).await {
                                 Ok(ctx) => {
                                     web_sys::console::log_1(&"WGPUI: async WGPU init OK".into());
-                                    wgpu_ctx.set(GpuContext::Wgpu(Arc::new(ctx))).ok();
+                                    wgpu_ctx.set(Arc::new(ctx));
                                 }
                                 Err(e) => {
                                     let msg = format!("WGPUI: WASM WGPU init failed: {e}");
@@ -1333,11 +1732,23 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
             }
         }
 
+        // GPUI-3D: back on screen, with a new native window.
+        #[cfg(target_os = "android")]
+        for window in self.windows.values() {
+            window.restore_renderer();
+        }
+
         if let Some(on_finish_launching) = self.on_finish_launching.take() {
             on_finish_launching();
         } else if let Some(mut callback) = self.callbacks.on_reopen.take() {
             callback();
             self.callbacks.on_reopen.set(Some(callback));
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            self.launched = true;
+            self.flush_open_urls();
         }
 
         self.clear_active_context();
@@ -1349,20 +1760,40 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
         window_id: winit::window::WindowId,
         event: winit::event::WindowEvent,
     ) {
-        let _t = crate::render_stats::scope("loop: window_event");
+        // GPUI-3D: a finger comes back here as the mouse events it stands for.
+        #[cfg(gpui_mobile)]
+        if let winit::event::WindowEvent::Touch(touch) = event {
+            for event in self.touch.touch(touch.id, touch.phase, touch.location) {
+                self.window_event(event_loop, window_id, event.into_window_event(touch.device_id));
+            }
+            return;
+        }
+        self.ran_since_wait = true;
+        // One span per winit event, named by kind; everything the event causes
+        // (input dispatch, resize, redraw) nests underneath.
+        let _window_event_scope =
+            crate::render_stats::external_scope(window_event_span_name(&event));
+        let _ui_work =
+            crate::ui_work::enter(crate::ui_work::UiWork::Stage(window_event_span_name(&event)));
         self.set_active_context(event_loop);
 
         let Some(window) = self.windows.get(&window_id) else {
             return;
         };
 
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        if let Some(adapter) = window.0.accessibility.borrow_mut().as_mut() {
+            adapter.process_event(window.window(), &event);
+        }
+
         match event {
             winit::event::WindowEvent::HoveredFile(path) => {
+                self.hovered_window_id.set(Some(window_id));
                 if !self.hovered_external_paths.iter().any(|p| p == &path) {
                     self.hovered_external_paths.push(path);
                 }
 
-                let position = window.0.state.mouse_position.get();
+                let position = window.external_drag_position();
 
                 // Start external drag once with all currently known hovered paths.
                 if self.hovered_external_paths.len() == 1 {
@@ -1396,11 +1827,11 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
             }
 
             winit::event::WindowEvent::DroppedFile(path) => {
+                let position = window.external_drag_position();
                 // Some backends may emit drop without prior hover events.
                 if self.hovered_external_paths.is_empty() {
                     self.hovered_external_paths.push(path);
 
-                    let position = window.0.state.mouse_position.get();
                     let entered = PlatformInput::FileDrop(FileDropEvent::Entered {
                         position,
                         paths: ExternalPaths(self.hovered_external_paths.clone().into()),
@@ -1415,7 +1846,6 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
                         });
                 }
 
-                let position = window.0.state.mouse_position.get();
                 let submit = PlatformInput::FileDrop(FileDropEvent::Submit { position });
 
                 window
@@ -1438,30 +1868,12 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
                 window.window().request_redraw();
                 let scale_factor = window.scale_factor();
 
-                if let Some(renderer) = window.0.renderer.get() {
-                    renderer.borrow_mut().update_drawable_size(Size {
-                        width: DevicePixels(physical_size.width as i32),
-                        height: DevicePixels(physical_size.height as i32),
-                    });
-                } else {
-                    // Renderer may not exist yet if initialization was skipped
-                    // (e.g. canvas reported 0x0 on WASM). Create it now.
-                    let mut renderer = window
-                        .0
-                        .gpu
-                        .new_renderer(
-                            window.window(),
-                            &window.0.sprite_atlas,
-                            physical_size.width,
-                            physical_size.height,
-                        )
-                        .expect("Failed to create renderer from resize");
-                    renderer.update_drawable_size(Size {
-                        width: DevicePixels(physical_size.width as i32),
-                        height: DevicePixels(physical_size.height as i32),
-                    });
-                    let _ = window.0.renderer.set(RefCell::new(renderer));
-                }
+                // Inline: the swapchain is reconfigured now. Threaded: the
+                // compositor is held until the frame for this size is posted,
+                // so it never shows the old layout at the new size.
+                #[cfg(target_os = "windows")]
+                window.0.compositor.begin_resize(window.0.compositor_key);
+                window.resized(physical_size);
                 let size = crate::Size {
                     width: crate::Pixels(physical_size.width as f32 / scale_factor),
                     height: crate::Pixels(physical_size.height as f32 / scale_factor),
@@ -1475,11 +1887,19 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
                         cb(size, scale_factor);
                     });
 
-                // Trame synchrone, après `on_resize` : sans elle le glissement
-                // de bordure ne montre rien avant `WM_EXITSIZEMOVE` (voir
-                // `pump_frame`). Le `request_redraw` ci-dessus reste pour les
-                // plateformes où la trame peut attendre la boucle.
-                pump_frame(window);
+                // Draw now and present before returning. The redraw requested
+                // above arrives as WM_PAINT, which Windows delivers only when
+                // the queue is otherwise empty: during a drag it can be many
+                // sizes late.
+                #[cfg(target_os = "windows")]
+                {
+                    window.request_frame(true);
+                    window.0.compositor.finish_resize(window.0.compositor_key);
+                }
+            }
+
+            winit::event::WindowEvent::Occluded(false) => {
+                window.surface_revealed();
             }
 
             winit::event::WindowEvent::Moved(_) => {
@@ -1497,7 +1917,7 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
                     // Disable IME immediately on OS focus loss. Enabling is
                     // synchronized after a completed frame, once we know a
                     // focused text input handler is actually installed.
-                    window.window().set_ime_allowed(false);
+                    window.set_ime_allowed(false);
                 }
                 if active {
                     self.active_window_id.set(Some(window_id));
@@ -1548,52 +1968,117 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
             }
 
             winit::event::WindowEvent::RedrawRequested => {
-                pump_frame(window);
+                let physical_size = super::window::drawable_size(window.window());
+                if physical_size.width == 0 || physical_size.height == 0 {
+                    return;
+                }
+
+                // `WGPUI_DEBUG_UI_STALL_MS`: a slow UI frame on purpose.
+                crate::debug_ui_stall::maybe_stall();
+
+                window.request_frame(false);
             }
 
+            // On X11 and Windows, winit presses every key that is down when a
+            // window gets the focus. That press was meant for another window.
             winit::event::WindowEvent::KeyboardInput {
-                event:
-                    winit::event::KeyEvent {
-                        logical_key,
-                        state,
-                        text,
-                        repeat,
-                        ..
-                    },
+                event,
+                is_synthetic: true,
                 ..
-            } => {
+            } if event.state == winit::event::ElementState::Pressed => {}
+
+            winit::event::WindowEvent::KeyboardInput { event, .. } => {
+                #[cfg(not(any(target_family = "wasm", gpui_mobile)))]
+                let native_text = {
+                    use winit::platform::modifier_supplement::KeyEventExtModifierSupplement as _;
+                    event.text_with_all_modifiers()
+                };
+                #[cfg(any(target_family = "wasm", gpui_mobile))]
+                let native_text = event.text.as_deref();
+
                 let modifiers = self.current_modifiers;
+                let state = event.state;
 
-                if let Some(keystroke) = winit_key_to_keystroke(&logical_key, modifiers, &text) {
-                    let pressed = matches!(state, winit::event::ElementState::Pressed);
-                    let key_char = keystroke.key_char.clone();
-                    let platform_event = match state {
-                        winit::event::ElementState::Pressed => {
-                            PlatformInput::KeyDown(KeyDownEvent {
-                                keystroke,
-                                is_held: repeat,
-                                prefer_character_input: false,
-                            })
-                        }
-                        winit::event::ElementState::Released => {
-                            PlatformInput::KeyUp(KeyUpEvent { keystroke })
-                        }
-                    };
-
-                    let mut result = None;
+                // Modifier keys make no keystroke, and winit's modifier state
+                // does not say the side on most platforms: the physical key
+                // does.
+                let down = state == winit::event::ElementState::Pressed;
+                if set_modifier_side(&mut self.modifier_sides, event.physical_key, down) {
+                    let platform_event = PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+                        modifiers,
+                        capslock: Capslock::default(),
+                        sides: Some(self.modifier_sides),
+                    });
                     window
                         .0
                         .state
                         .callbacks
                         .invoke_mut(&window.0.state.callbacks.on_input, |cb| {
-                            result = Some(cb(platform_event.clone()));
+                            cb(platform_event.clone());
                         });
+                }
 
-                    if let Some(text) = typed_text_to_insert(pressed, modifiers, key_char, result) {
-                        let mut handler = window.0.state.input_handler.borrow_mut();
-                        if let Some(input_handler) = handler.as_mut() {
-                            input_handler.replace_text_in_range(None, &text);
+                if matches!(event.logical_key, winit::keyboard::Key::Dead(_))
+                    && state == winit::event::ElementState::Pressed
+                    && let Some(mut input_handler) = window.0.state.input_handler.take()
+                {
+                    input_handler.invalidate_pending_key_input();
+                    window.0.state.input_handler.replace(Some(input_handler));
+                }
+
+                if let Some(keystroke) =
+                    winit_key_to_keystroke(&event.logical_key, modifiers, native_text)
+                {
+                    let (platform_event, key_char) = match state {
+                        winit::event::ElementState::Pressed => (
+                            PlatformInput::KeyDown(KeyDownEvent {
+                                keystroke: keystroke.clone(),
+                                is_held: event.repeat,
+                                prefer_character_input: false,
+                            }),
+                            keystroke.key_char,
+                        ),
+                        winit::event::ElementState::Released => {
+                            (PlatformInput::KeyUp(KeyUpEvent { keystroke }), None)
                         }
+                    };
+
+                    let result = match window.0.state.callbacks.on_input.take() {
+                        Some(mut cb) => {
+                            let result = cb(platform_event);
+                            window.0.state.callbacks.on_input.set(Some(cb));
+                            result
+                        }
+                        None => crate::DispatchEventResult {
+                            propagate: true,
+                            default_prevented: false,
+                        },
+                    };
+
+                    // Key events carry text on most platforms. Wayland also
+                    // sends direct text through its enabled text-input protocol,
+                    // so that backend uses IME commits as its sole text source.
+                    // The other backends reserve IME commits for compositions.
+                    if result.propagate
+                        && let Some(key_char) = key_char
+                        && !matches!(text_input_backend(&window), TextInputBackend::Wayland)
+                        && let Some(mut input_handler) = window.0.state.input_handler.take()
+                    {
+                        let composition = window.0.state.ime_composition.get();
+                        if composition == ImeCompositionState::ClearedForCommit {
+                            // Winit sends an empty preedit immediately before a
+                            // commit. A new printable key before that commit
+                            // means the preedit was cancelled instead.
+                            window
+                                .0
+                                .state
+                                .ime_composition
+                                .set(ImeCompositionState::Idle);
+                        }
+                        if composition != ImeCompositionState::Composing {
+                            input_handler.replace_text_in_range(None, &key_char);
+                        }
+                        window.0.state.input_handler.replace(Some(input_handler));
                     }
                 }
             }
@@ -1601,12 +2086,23 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
             winit::event::WindowEvent::ModifiersChanged(new_modifiers) => {
                 let modifiers = winit_modifiers_to_gpui(new_modifiers.state());
                 self.current_modifiers = modifiers;
+                // A release that went elsewhere must not leave a side down.
+                for side in [
+                    &mut self.modifier_sides.left,
+                    &mut self.modifier_sides.right,
+                ] {
+                    side.shift &= modifiers.shift;
+                    side.control &= modifiers.control;
+                    side.alt &= modifiers.alt;
+                    side.platform &= modifiers.platform;
+                }
 
                 window.0.state.modifiers.set(modifiers);
 
                 let platform_event = PlatformInput::ModifiersChanged(ModifiersChangedEvent {
                     modifiers,
                     capslock: Capslock::default(),
+                    sides: Some(self.modifier_sides),
                 });
 
                 window
@@ -1709,7 +2205,7 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
                 let mouse_button = winit_mouse_button_to_gpui(button);
                 let modifiers = self.current_modifiers;
 
-                if std::env::var_os("GPUI_DEBUG_MOUSE").is_some() {
+                if crate::window::debug_mouse() {
                     eprintln!(
                         "[WGPUI] macOS MouseInput {:?} {:?} @ {:?} hovered={} pressed_button={:?}",
                         state,
@@ -1744,8 +2240,6 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
                         );
                     }
                     winit::event::ElementState::Released => {
-                        let dispatch =
-                            Self::release_should_dispatch(self.pressed_button, mouse_button);
                         self.pressed_button = None;
                         if let Some(pending) = self.pending_releases.get_mut(&window_id) {
                             pending.remove(&mouse_button);
@@ -1756,21 +2250,20 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
                         if mouse_button == MouseButton::Left {
                             window.window().request_redraw();
                         }
-                        if dispatch {
-                            let platform_event = PlatformInput::MouseUp(MouseUpEvent {
-                                button: mouse_button,
-                                position,
-                                modifiers,
-                                click_count: self.click_state.current_count,
-                            });
 
-                            window.0.state.callbacks.invoke_mut(
-                                &window.0.state.callbacks.on_input,
-                                |cb| {
-                                    cb(platform_event.clone());
-                                },
-                            );
-                        }
+                        let platform_event = PlatformInput::MouseUp(MouseUpEvent {
+                            button: mouse_button,
+                            position,
+                            modifiers,
+                            click_count: self.click_state.current_count,
+                        });
+
+                        window.0.state.callbacks.invoke_mut(
+                            &window.0.state.callbacks.on_input,
+                            |cb| {
+                                cb(platform_event.clone());
+                            },
+                        );
                     }
                 }
             }
@@ -1830,60 +2323,16 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
 const DOUBLE_CLICK_THRESHOLD_MS: u128 = 500;
 const DOUBLE_CLICK_DISTANCE: f32 = 5.0;
 
-/// Ceiling on how often `about_to_wait` re-arms itself while idle (see the
-/// call site in `about_to_wait`). 4ms = 250Hz, comfortably above any current
-/// display's refresh rate, so no platform is ever kept waiting for a frame it
-/// could show — this only removes the tens-of-thousands-of-Hz spin that
-/// `ControlFlow::Poll` produced with nothing to show.
-const IDLE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(4);
-
-/// Une trame de fenêtre : blit rapide des surfaces en attente, puis
-/// `on_request_frame`. Appelée par `RedrawRequested` **et** directement par
-/// `WindowEvent::Resized`.
-///
-/// Pourquoi l'appel direct : pendant le glissement d'une bordure, Windows
-/// tient sa propre boucle modale (`WM_ENTERSIZEMOVE` → `WM_EXITSIZEMOVE`) et
-/// `WM_PAINT` n'est synthétisé que quand la file est vide — le flot de
-/// `WM_MOUSEMOVE`/`WM_SIZE` l'affame, donc `request_redraw()` seul ne produit
-/// aucune trame avant la fin du geste. Le fil de rendu externe se bloque
-/// derrière : `SurfaceRegistry::resize` refuse tant que `redraw_pending` est
-/// posé, et seul le compositeur le lève.
-fn pump_frame(window: &CrossWindow) {
-    let physical_size = window.window().inner_size();
-    if physical_size.width == 0 || physical_size.height == 0 {
-        return;
-    }
-
-    // `force_render` means "the cached-view fast paths cannot be
-    // trusted this frame, run a full compositor pass": a surface
-    // published by `present_synced` must be recomposited under the
-    // chrome (the old direct-blit shortcut painted it over the chrome
-    // and was disabled 2026-09-03, then removed).
-    //
-    // Having no pending surfaces at all is the ordinary case (no
-    // wgpu surfaces in the tree, or a render thread using
-    // `present_synced_silent`) and must NOT force a render:
-    // `about_to_wait` requests a redraw on every event-loop
-    // iteration, so forcing here would run `window.refresh()` — and
-    // thereby discard every cached view — at event-loop rate.
-    let mut force_render = false;
-    let mut require_presentation = false;
-    if let Some(renderer) = window.0.renderer.get() {
-        let renderer_ref = renderer.borrow();
-        force_render = renderer_ref.has_pending_surfaces();
-        require_presentation = renderer_ref.any_unconsumed_surface_frame();
-    }
-
-    window.0.state.callbacks.invoke_mut(
-        &window.0.state.callbacks.on_request_frame,
-        |cb| {
-            cb(crate::RequestFrameOptions {
-                force_render,
-                require_presentation,
-            });
-        },
-    );
-}
+/// How often a window that keeps wanting frames is asked to redraw. 250 Hz is
+/// above the refresh rate of nearly every display, so no window waits for a
+/// frame it could show.
+const FRAME_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(4);
+/// How long the event loop sleeps when nothing happens. Another thread losing
+/// the GPU device sends no event, so `recover_lost_device` has to look.
+const IDLE_WAKE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+/// How often a replacement for a lost GPU device is tried.
+#[cfg(not(target_family = "wasm"))]
+const DEVICE_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl ClickState {
     fn update(
@@ -1959,6 +2408,43 @@ fn byte_to_utf16_offset(text: &str, byte_offset: usize) -> usize {
 /// winit's IME protocol onto GPUI's `InputHandler` (the `NSTextInputClient`-style
 /// API). Without this, IME composition/commit text never reaches the editor and
 /// the candidate window is never positioned.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextInputBackend {
+    Wayland,
+    X11,
+    Other,
+}
+
+fn text_input_backend(window: &CrossWindow) -> TextInputBackend {
+    #[cfg(target_os = "linux")]
+    {
+        use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+
+        return match window
+            .window()
+            .display_handle()
+            .map(|handle| handle.as_raw())
+        {
+            Ok(RawDisplayHandle::Wayland(_)) => TextInputBackend::Wayland,
+            Ok(RawDisplayHandle::Xlib(_) | RawDisplayHandle::Xcb(_)) => TextInputBackend::X11,
+            _ => TextInputBackend::Other,
+        };
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = window;
+        TextInputBackend::Other
+    }
+}
+
+fn accepts_ime_commit_without_preedit(window: &CrossWindow) -> bool {
+    matches!(
+        text_input_backend(window),
+        TextInputBackend::Wayland | TextInputBackend::X11
+    )
+}
+
 fn handle_ime_event(window: &CrossWindow, ime: &winit::event::Ime) {
     let mut handler = window.0.state.input_handler.borrow_mut();
     let Some(input_handler) = handler.as_mut() else {
@@ -1976,12 +2462,41 @@ fn handle_ime_event(window: &CrossWindow, ime: &winit::event::Ime) {
             });
             input_handler.replace_and_mark_text_in_range(None, text, selected_range);
             input_handler.update_ime_cursor();
+            let composition = window.0.state.ime_composition.get();
+            window.0.state.ime_composition.set(if text.is_empty() {
+                if composition != ImeCompositionState::Idle {
+                    ImeCompositionState::ClearedForCommit
+                } else {
+                    ImeCompositionState::Idle
+                }
+            } else {
+                ImeCompositionState::Composing
+            });
         }
         winit::event::Ime::Commit(text) => {
-            input_handler.replace_text_in_range(None, text);
+            let had_preedit = window.0.state.ime_composition.get() != ImeCompositionState::Idle;
+            window
+                .0
+                .state
+                .ime_composition
+                .set(ImeCompositionState::Idle);
+
+            // X11 chooses either a key event or an IME commit while composing;
+            // Wayland's text-input protocol is the sole text source on that
+            // backend. Windows and macOS commits are accepted only when an IME
+            // preedit established an active composition.
+            if !had_preedit && !accepts_ime_commit_without_preedit(window) {
+                return;
+            }
+            input_handler.commit_text(text);
             input_handler.update_ime_cursor();
         }
         winit::event::Ime::Disabled => {
+            window
+                .0
+                .state
+                .ime_composition
+                .set(ImeCompositionState::Idle);
             input_handler.unmark_text();
         }
     }
@@ -2209,115 +2724,47 @@ fn find_action_at_index<'a>(
     None
 }
 
-/// winit 0.30 n'emet `Ime::Commit` que pour une vraie composition (texte
-/// marque) : sous Windows comme sous macOS, une frappe ordinaire n'arrive que
-/// dans `KeyboardInput.text`. Contrat Zed : inseree si le KeyDown n'a pas ete
-/// consomme (un raccourci en attente la rejoue via `replay_pending_input`).
-fn typed_text_to_insert(
-    pressed: bool,
-    modifiers: Modifiers,
-    key_char: Option<String>,
-    dispatch: Option<crate::DispatchEventResult>,
-) -> Option<String> {
-    // macOS : winit remplit `text` meme sous Cmd/Ctrl (Cmd+J -> "j"), ce que
-    // Cocoa n'insere jamais. Windows garde Ctrl+Alt, qui y porte AltGr.
-    let chord = cfg!(target_os = "macos") && (modifiers.control || modifiers.platform);
-    if chord || !cfg!(any(target_os = "windows", target_os = "macos")) {
-        return None;
-    }
-    let dispatch = dispatch?;
-    (pressed && dispatch.propagate && !dispatch.default_prevented)
-        .then_some(key_char)
-        .flatten()
-}
+/// Note a physical modifier key going down or up. Returns whether that changed
+/// which keys are down; other keys change nothing.
+fn set_modifier_side(
+    sides: &mut ModifierSides,
+    key: winit::keyboard::PhysicalKey,
+    down: bool,
+) -> bool {
+    use winit::keyboard::{KeyCode, PhysicalKey};
 
-#[cfg(test)]
-mod typed_text_tests {
-    use super::typed_text_to_insert;
-    use crate::{DispatchEventResult, Modifiers};
-
-    fn free() -> Option<DispatchEventResult> {
-        Some(DispatchEventResult {
-            propagate: true,
-            default_prevented: false,
-        })
-    }
-
-    fn plain() -> Modifiers {
-        Modifiers::none()
-    }
-
-    #[test]
-    fn unconsumed_key_down_with_a_character_is_inserted() {
-        for typed in ["1", "a", "A", ".", "-", "@", "é"] {
-            assert_eq!(
-                typed_text_to_insert(true, plain(), Some(typed.into()), free()),
-                Some(typed.to_string())
-            );
-        }
-    }
-
-    #[test]
-    fn key_up_and_keys_without_character_insert_nothing() {
-        assert_eq!(
-            typed_text_to_insert(false, plain(), Some("a".into()), free()),
-            None
-        );
-        assert_eq!(typed_text_to_insert(true, plain(), None, free()), None);
-    }
-
-    #[test]
-    fn consumed_or_prevented_key_down_leaves_insertion_to_the_consumer() {
-        let stopped = Some(DispatchEventResult {
-            propagate: false,
-            default_prevented: false,
-        });
-        let prevented = Some(DispatchEventResult {
-            propagate: true,
-            default_prevented: true,
-        });
-        assert_eq!(
-            typed_text_to_insert(true, plain(), Some("a".into()), stopped),
-            None
-        );
-        assert_eq!(
-            typed_text_to_insert(true, plain(), Some("a".into()), prevented),
-            None
-        );
-        assert_eq!(
-            typed_text_to_insert(true, plain(), Some("a".into()), None),
-            None
-        );
-    }
-
-    #[test]
-    fn option_characters_are_text_but_cmd_and_ctrl_chords_are_not_on_macos() {
-        let alt = Modifiers {
-            alt: true,
-            ..Modifiers::none()
-        };
-        assert_eq!(
-            typed_text_to_insert(true, alt, Some("|".into()), free()),
-            Some("|".to_string())
-        );
-        if cfg!(target_os = "macos") {
-            for chord in [Modifiers::command(), Modifiers::control()] {
-                assert_eq!(
-                    typed_text_to_insert(true, chord, Some("j".into()), free()),
-                    None
-                );
-            }
-        }
-    }
+    let PhysicalKey::Code(code) = key else {
+        return false;
+    };
+    let held = match code {
+        KeyCode::ShiftLeft => &mut sides.left.shift,
+        KeyCode::ShiftRight => &mut sides.right.shift,
+        KeyCode::ControlLeft => &mut sides.left.control,
+        KeyCode::ControlRight => &mut sides.right.control,
+        KeyCode::AltLeft => &mut sides.left.alt,
+        KeyCode::AltRight => &mut sides.right.alt,
+        KeyCode::SuperLeft => &mut sides.left.platform,
+        KeyCode::SuperRight => &mut sides.right.platform,
+        _ => return false,
+    };
+    std::mem::replace(held, down) != down
 }
 
 fn winit_key_to_keystroke(
     logical_key: &winit::keyboard::Key,
     modifiers: Modifiers,
-    text: &Option<winit::keyboard::SmolStr>,
+    text_with_all_modifiers: Option<&str>,
 ) -> Option<Keystroke> {
     use winit::keyboard::Key as WKey;
     use winit::keyboard::NamedKey;
+
+    // Winit's ordinary text can be the logical letter on Ctrl and Command
+    // shortcuts. Use the native payload so AltGr and composed text still work.
+    let text = text_with_all_modifiers.filter(|text| {
+        !modifiers.platform && !text.is_empty() && !text.chars().any(char::is_control)
+    });
+    let unmodified_text =
+        !modifiers.control && !modifiers.platform && !modifiers.function && !modifiers.alt;
 
     let (key, key_char) = match logical_key {
         WKey::Named(named) => {
@@ -2360,39 +2807,29 @@ fn winit_key_to_keystroke(
                 _ => return None,
             };
             let key_char = match named {
-                NamedKey::Space
-                    if !modifiers.control
-                        && !modifiers.platform
-                        && !modifiers.function
-                        && !modifiers.alt =>
-                {
-                    Some(" ".to_string())
-                }
-
+                NamedKey::Space => text.or_else(|| unmodified_text.then_some(" ")),
                 _ => None,
             };
-            (key_name.to_string(), key_char)
+            (key_name.to_string(), key_char.map(str::to_owned))
         }
-        WKey::Character(ch) => {
-            let key = ch.to_lowercase();
-            let key_char = text.as_ref().map(|t| t.to_string()).or_else(|| {
-                if !modifiers.control
-                    && !modifiers.platform
-                    && !modifiers.function
-                    && !modifiers.alt
-                {
+        WKey::Character(character) => {
+            let key = character.to_lowercase();
+            let key_char = text.map(str::to_owned).or_else(|| {
+                (unmodified_text && text_with_all_modifiers.is_none()).then(|| {
                     if modifiers.shift {
-                        Some(ch.to_uppercase().to_string())
+                        character.to_uppercase()
                     } else {
-                        Some(ch.to_string())
+                        character.to_string()
                     }
-                } else {
-                    None
-                }
+                })
             });
             (key, key_char)
         }
-        WKey::Unidentified(_) | WKey::Dead(_) => return None,
+        WKey::Unidentified(_) => {
+            let text = text?;
+            (text.to_lowercase(), Some(text.to_owned()))
+        }
+        WKey::Dead(_) => return None,
     };
 
     Some(Keystroke {
@@ -2403,68 +2840,38 @@ fn winit_key_to_keystroke(
 }
 
 #[cfg(test)]
-mod release_dispatch_tests {
-    use crate::MouseButton;
-
-    /// Le source est lu plutôt qu'appelé : `release_should_dispatch` est une
-    /// méthode privée d'un type qui exige une boucle winit vivante. Ce que la
-    /// garde doit empêcher, c'est qu'UNE des deux branches redevienne
-    /// inconditionnelle — et ça, le texte le dit.
-    const SRC: &str = include_str!("platform.rs");
-
-    /// Bug du 2026-09-19 : `WindowEvent::MouseInput` dépêchait `MouseUp` sans
-    /// condition pendant que `DeviceEvent::Button` se gardait. Le même
-    /// relâchement physique produisait deux `MouseUp` quand le HID arrivait en
-    /// premier, et un clic droit retirait deux sommets au lieu d'un.
-    #[test]
-    fn les_deux_branches_de_relachement_passent_par_la_meme_garde() {
-        // Littéral coupé : `SRC` est CE fichier, un motif d'un seul tenant se
-        // compterait lui-même.
-        let needle = concat!("Self::release_should_dispatch(self.", "pressed_button, mouse_button)");
-        let n = SRC.matches(needle).count();
-        assert_eq!(
-            n, 2,
-            "les deux branches de relachement (fenetre ET HID) doivent passer \
-             par la garde ; trouve {n}"
-        );
-        let recopiee = concat!("if self.pressed_button ==", " Some(mouse_button) {");
-        assert!(
-            !SRC.contains(recopiee),
-            "garde recopiee a la main : un seul enonce, sinon les deux derivent"
-        );
-    }
-
-    /// `pending_releases` n'est alimenté que par le flux HID : s'en servir
-    /// comme garde avalerait tout clic synthétique (`PostMessageW`), donc le
-    /// harnais de recette lui-même.
-    #[test]
-    fn la_garde_ne_se_gage_pas_sur_pending_releases() {
-        assert!(
-            !SRC.contains("fn release_should_dispatch(pressed: Option<MouseButton>, released: MouseButton) -> bool {\n        pressed == Some(released) && "),
-            "la garde doit rester sur pressed_button seul"
-        );
-    }
-
-    #[test]
-    fn un_bouton_relache_sans_appui_connu_ne_depeche_pas() {
-        // Reproduit l'enonce de la garde sans instancier la plateforme.
-        let g = |pressed: Option<MouseButton>, released: MouseButton| pressed == Some(released);
-        assert!(g(Some(MouseButton::Right), MouseButton::Right));
-        assert!(!g(None, MouseButton::Right));
-        assert!(!g(Some(MouseButton::Left), MouseButton::Right));
-    }
-}
-
-#[cfg(test)]
 mod tests {
-    use super::winit_key_to_keystroke;
-    use crate::Modifiers;
+    use super::{
+        clipboard_item_from_contents, set_modifier_side, system_clipboard_contents,
+        winit_key_to_keystroke,
+    };
+    use crate::{ClipboardEntry, ClipboardFormat, ClipboardItem, ModifierSides, Modifiers};
+    use clipboard_rs::ClipboardContent;
     use winit::keyboard::{Key, NamedKey};
+
+    #[test]
+    fn a_modifier_key_is_noted_on_its_own_side() {
+        use winit::keyboard::{KeyCode, PhysicalKey};
+
+        let mut sides = ModifierSides::default();
+        let right_shift = PhysicalKey::Code(KeyCode::ShiftRight);
+        assert!(set_modifier_side(&mut sides, right_shift, true));
+        assert!(sides.right.shift && !sides.left.shift);
+        // A repeat changes nothing, and neither does a key that is no modifier.
+        assert!(!set_modifier_side(&mut sides, right_shift, true));
+        assert!(!set_modifier_side(
+            &mut sides,
+            PhysicalKey::Code(KeyCode::KeyW),
+            true
+        ));
+        assert!(set_modifier_side(&mut sides, right_shift, false));
+        assert_eq!(sides, ModifierSides::default());
+    }
 
     #[test]
     fn translates_space_to_text_input() {
         let keystroke =
-            winit_key_to_keystroke(&Key::Named(NamedKey::Space), Modifiers::default(), &None)
+            winit_key_to_keystroke(&Key::Named(NamedKey::Space), Modifiers::default(), None)
                 .expect("space should produce a keystroke");
 
         assert_eq!(keystroke.key, "space");
@@ -2479,12 +2886,207 @@ mod tests {
                 platform: true,
                 ..Modifiers::default()
             },
-            &None,
+            Some(" "),
         )
         .expect("command-space should still produce a keystroke");
 
         assert_eq!(keystroke.key, "space");
         assert_eq!(keystroke.key_char, None);
+    }
+
+    #[test]
+    fn only_native_text_is_available_from_modified_keys() {
+        for (modifiers, native_text, expected) in [
+            (
+                Modifiers {
+                    platform: true,
+                    ..Default::default()
+                },
+                "k",
+                None,
+            ),
+            (
+                Modifiers {
+                    control: true,
+                    ..Default::default()
+                },
+                "\u{b}",
+                None,
+            ),
+            (
+                Modifiers {
+                    control: true,
+                    alt: true,
+                    ..Default::default()
+                },
+                "€",
+                Some("€"),
+            ),
+            (
+                Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+                "K",
+                Some("K"),
+            ),
+            (Modifiers::default(), "é", Some("é")),
+        ] {
+            let keystroke =
+                winit_key_to_keystroke(&Key::Character("k".into()), modifiers, Some(native_text))
+                    .expect("the logical key remains available for matching");
+            assert_eq!(keystroke.key, "k");
+            assert_eq!(keystroke.key_char.as_deref(), expected);
+        }
+    }
+
+    const TEST_FORMAT: ClipboardFormat = ClipboardFormat {
+        mime_type: "application/x-gpui-test-data",
+        macos_uti: "dev.gpui.test-data",
+    };
+    const OTHER_FORMAT: ClipboardFormat = ClipboardFormat {
+        mime_type: "application/x-gpui-test-other",
+        macos_uti: "dev.gpui.test-other",
+    };
+
+    #[test]
+    fn custom_formats_roundtrip_with_text_and_binary_data() {
+        let original = ClipboardItem::new_string("clipboard text".to_owned())
+            .with_custom(TEST_FORMAT, vec![0, 255, 128, 0])
+            .with_custom(OTHER_FORMAT, Vec::new());
+        let contents = system_clipboard_contents(&original).expect("item should be supported");
+        assert!(contents.iter().any(|content| matches!(content,
+            ClipboardContent::Other(name, data)
+                if name == TEST_FORMAT.native_name() && data == &[0, 255, 128, 0]
+        )));
+        let restored = clipboard_item_from_contents(contents, &[TEST_FORMAT, OTHER_FORMAT])
+            .expect("item should be readable");
+        assert_eq!(restored, original);
+    }
+
+    #[test]
+    fn custom_data_roundtrips_without_text() {
+        let original = ClipboardItem::from(ClipboardEntry::Custom {
+            format: TEST_FORMAT,
+            data: vec![0, 255],
+        });
+        let contents =
+            system_clipboard_contents(&original).expect("custom data should be supported");
+        let restored = clipboard_item_from_contents(contents, &[TEST_FORMAT])
+            .expect("custom data should be readable without text");
+        assert_eq!(restored, original);
+        assert!(restored.text().is_none());
+    }
+
+    #[test]
+    fn only_requested_custom_formats_are_read() {
+        let original = ClipboardItem::new_string("clipboard text".to_owned())
+            .with_custom(TEST_FORMAT, vec![1])
+            .with_custom(OTHER_FORMAT, vec![2]);
+        let contents = system_clipboard_contents(&original).expect("item should be supported");
+        let restored = clipboard_item_from_contents(contents, &[OTHER_FORMAT])
+            .expect("text and requested format should be readable");
+        assert_eq!(restored.text().as_deref(), Some("clipboard text"));
+        assert!(restored.custom(TEST_FORMAT).is_none());
+        assert_eq!(restored.custom(OTHER_FORMAT), Some([2].as_slice()));
+        assert!(
+            clipboard_item_from_contents(
+                vec![ClipboardContent::Other(
+                    "application/x-unknown".to_owned(),
+                    vec![1]
+                )],
+                &[TEST_FORMAT],
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn replacing_custom_data_preserves_other_representations() {
+        let item = ClipboardItem::new_string("clipboard text".to_owned())
+            .with_custom(TEST_FORMAT, vec![1])
+            .with_custom(OTHER_FORMAT, vec![2])
+            .with_custom(TEST_FORMAT, vec![3]);
+        assert_eq!(item.entries().len(), 3);
+        assert_eq!(item.custom(TEST_FORMAT), Some([3].as_slice()));
+        assert_eq!(item.custom(OTHER_FORMAT), Some([2].as_slice()));
+        assert_eq!(item.text().as_deref(), Some("clipboard text"));
+    }
+
+    #[test]
+    fn plain_clipboard_text_does_not_offer_custom_formats() {
+        let item = ClipboardItem::new_string("plain".to_owned());
+        let contents = system_clipboard_contents(&item).expect("text item should be supported");
+        let restored = clipboard_item_from_contents(contents, &[TEST_FORMAT])
+            .expect("text should still be readable when a custom format is unavailable");
+        assert_eq!(restored, item);
+        assert!(restored.custom(TEST_FORMAT).is_none());
+    }
+
+    #[gpui::test]
+    fn custom_formats_are_requested_through_app_context(cx: &mut crate::TestAppContext) {
+        let item = ClipboardItem::new_string("clipboard text".to_owned())
+            .with_custom(TEST_FORMAT, vec![0, 255])
+            .with_custom(OTHER_FORMAT, vec![1]);
+        cx.update(|cx| {
+            cx.write_to_clipboard(item.clone());
+            let plain = cx.read_from_clipboard().expect("text should be readable");
+            assert_eq!(plain.text().as_deref(), Some("clipboard text"));
+            assert!(plain.custom(TEST_FORMAT).is_none());
+            let custom = cx
+                .read_from_clipboard_with_formats(&[TEST_FORMAT])
+                .expect("custom data should be readable");
+            assert_eq!(custom.custom(TEST_FORMAT), Some([0, 255].as_slice()));
+            assert!(custom.custom(OTHER_FORMAT).is_none());
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn custom_data_roundtrips_through_macos_pasteboard() {
+        use objc2::{rc::autoreleasepool, runtime::ProtocolObject};
+        use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardTypeString};
+        use objc2_foundation::{NSArray, NSData, NSString};
+
+        autoreleasepool(|_| unsafe {
+            // A private pasteboard leaves the user's general clipboard untouched.
+            let pasteboard = NSPasteboard::pasteboardWithUniqueName();
+            let pasteboard_item = NSPasteboardItem::new();
+            let original = ClipboardItem::new_string("clipboard text".to_owned())
+                .with_custom(TEST_FORMAT, vec![0, 255, 128, 0]);
+            let contents = system_clipboard_contents(&original).expect("item should be supported");
+            for content in contents {
+                let written = match content {
+                    ClipboardContent::Text(text) => pasteboard_item
+                        .setString_forType(&NSString::from_str(&text), NSPasteboardTypeString),
+                    ClipboardContent::Other(format, data) => pasteboard_item
+                        .setData_forType(&NSData::with_bytes(&data), &NSString::from_str(&format)),
+                    _ => panic!("unexpected clipboard representation"),
+                };
+                assert!(written, "pasteboard representation should be accepted");
+            }
+            let objects = NSArray::from_vec(vec![ProtocolObject::from_retained(pasteboard_item)]);
+            assert!(pasteboard.writeObjects(&objects));
+
+            let text = pasteboard
+                .stringForType(NSPasteboardTypeString)
+                .expect("pasteboard text should be readable");
+            let data = pasteboard
+                .dataForType(&NSString::from_str(TEST_FORMAT.macos_uti))
+                .expect("pasteboard custom data should be readable");
+            let restored = clipboard_item_from_contents(
+                vec![
+                    ClipboardContent::Text(text.to_string()),
+                    ClipboardContent::Other(
+                        TEST_FORMAT.macos_uti.to_owned(),
+                        data.bytes().to_vec(),
+                    ),
+                ],
+                &[TEST_FORMAT],
+            )
+            .expect("item should be readable");
+            assert_eq!(restored, original);
+        });
     }
 }
 

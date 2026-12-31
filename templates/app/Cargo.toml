@@ -1,0 +1,12 @@
+[package]
+name = "my-3d-app"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# GPUI, wgpu and the 3D viewport, in one dependency.
+gpui3d-shell = { git = "https://github.com/RandazzoMaxime/GPUI-3D", features = ["wgpu"] }
+
+# Debug builds draw with optimized libraries: your own code stays quick to compile.
+[profile.dev.package."*"]
+opt-level = 3

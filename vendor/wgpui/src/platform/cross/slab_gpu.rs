@@ -28,7 +28,6 @@
 //! path. Wrong pixels are never shipped silently; a missing panel for one
 //! frame is the documented last resort.
 
-use super::hal::{BufferUsage, Gpu};
 use std::sync::LazyLock;
 
 use collections::{FxHashMap, FxHashSet};
@@ -213,6 +212,11 @@ impl TransformTable {
     pub fn release(&mut self, key: LayerKey) {
         if let Some(slot) = self.slot_of.remove(&key) {
             self.values[slot as usize] = GpuLayerTransform::default();
+            // The GPU copy still holds the old owner's translate. Without this,
+            // a new owner whose translate equals the reset value (a texture
+            // bake's identity) compares equal, never writes, and draws at the
+            // previous layer's offset.
+            self.dirty.insert(slot);
             self.free_slots.push(slot);
         }
     }
@@ -287,6 +291,9 @@ pub(crate) struct SlabRegistry {
     /// draw paths; all of them run on the UI thread, so contention never
     /// happens — the lock exists for the borrow checker, not for threads.
     pending_rerecord: Mutex<Vec<LayerKey>>,
+    /// Dead atlas pages named by content drawn without a layer key; see
+    /// [`Self::request_page_rerecord`].
+    pending_dead_pages: Mutex<Vec<AtlasTextureId>>,
 }
 
 impl Default for SlabRegistry {
@@ -300,6 +307,7 @@ impl Default for SlabRegistry {
             zero_move_streak: 0,
             uploads_since_last_plan: 0,
             pending_rerecord: Mutex::new(Vec::new()),
+            pending_dead_pages: Mutex::new(Vec::new()),
         }
     }
 }
@@ -339,6 +347,34 @@ impl SlabRegistry {
     /// per window draw.
     pub fn take_rerecord_requests(&self) -> Vec<LayerKey> {
         std::mem::take(&mut self.pending_rerecord.lock())
+    }
+
+    /// Report an atlas page that retained content still names but that no
+    /// longer exists, for content drawn without a layer key (sprites replayed
+    /// inline). The owning window re-records exactly the layers whose retained
+    /// sprites sit on the page.
+    pub fn request_page_rerecord(&self, page: AtlasTextureId) {
+        self.pending_dead_pages.lock().push(page);
+    }
+
+    pub fn take_dead_page_requests(&self) -> Vec<AtlasTextureId> {
+        std::mem::take(&mut self.pending_dead_pages.lock())
+    }
+
+    /// Whether any request is waiting for the owning window. The platform
+    /// window schedules a redraw whenever this is true after a draw: content
+    /// the renderer skipped is only ever restored by a draw, so a request
+    /// without one leaves it blank until something unrelated redraws.
+    pub fn has_pending_requests(&self) -> bool {
+        !self.pending_rerecord.lock().is_empty() || !self.pending_dead_pages.lock().is_empty()
+    }
+
+    pub fn reject_upload(&mut self, key: LayerKey) {
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.uploaded_generation = None;
+            entry.awaiting_rerecord = true;
+        }
+        self.request_rerecord([key]);
     }
 
     /// Decide whether drawing a span for (`key`, `content_token`) needs work.
@@ -443,12 +479,61 @@ impl SlabRegistry {
         }
     }
 
+    /// Keep a layer drawn this frame out of idle GC. `note_referenced_pages`
+    /// only runs for spans that sample the atlas, so a quads-only layer drawn
+    /// every frame would otherwise be reclaimed and re-uploaded periodically.
+    pub fn note_span_referenced(&mut self, key: LayerKey) {
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.last_referenced_frame = self.frame;
+        }
+    }
+
     pub fn note_span_drawn_clean(&self) {
         crate::render_stats::count(COUNTER_SPANS_DRAWN_CLEAN);
     }
 
-    pub fn note_span_skipped_awaiting_rerecord(&self) {
+    /// Count a span that will not draw and ask for the layer to be rebuilt.
+    /// One call does both so a skip can never go unrequested: the original
+    /// request may already have been consumed by a draw that could not act
+    /// on it, and a skip with no request left blanks the layer until an
+    /// unrelated redraw.
+    pub fn skip_span_and_request_rerecord(&self, key: LayerKey) {
+        self.request_rerecord([key]);
         crate::render_stats::count(COUNTER_SPANS_SKIPPED_EVICTED);
+    }
+
+    /// One line of residency state for a span of `key` carrying
+    /// `content_token` and `totals`, for frame snapshots.
+    pub fn describe_entry(
+        &self,
+        key: LayerKey,
+        content_token: u64,
+        totals: [u32; SlabKind::COUNT],
+    ) -> String {
+        let Some(entry) = self.entries.get(&key) else {
+            return "NO ENTRY (never uploaded, or reclaimed)".to_string();
+        };
+        let translate = self
+            .transforms
+            .values
+            .get(entry.transform_slot as usize)
+            .map(|value| value.translate);
+        format!(
+            "token {}{}, counts {:?}{}, uploaded {}, poisoned {}, awaiting re-record {}, \
+             last referenced frame {} (now {}), transform slot {} translate {:?}, slabs {:?}",
+            entry.content_token,
+            if entry.content_token == content_token { " (matches)" } else { " (STALE vs span)" },
+            entry.counts,
+            if entry.counts == totals { "" } else { " (MISMATCH vs span totals)" },
+            entry.uploaded_generation == Some(entry.slabs.generation),
+            entry.poisoned,
+            entry.awaiting_rerecord,
+            entry.last_referenced_frame,
+            self.frame,
+            entry.transform_slot,
+            translate,
+            entry.slabs,
+        )
     }
 
     /// Whether spans for this key must not draw this frame (eviction pending).
@@ -456,6 +541,13 @@ impl SlabRegistry {
         self.entries
             .get(&key)
             .is_some_and(|entry| entry.awaiting_rerecord)
+    }
+
+    /// Gate stale data while allowing a newly recorded layer to recover.
+    pub fn is_awaiting_same_content(&self, key: LayerKey, content_token: u64) -> bool {
+        self.entries.get(&key).is_some_and(|entry| {
+            entry.awaiting_rerecord && entry.content_token == content_token
+        })
     }
 
     /// Poison entries referencing any of `pages` (evicted atlas textures).
@@ -551,8 +643,8 @@ impl SlabRegistry {
         self.allocator.compaction_plan()
     }
 
-    /// Apply `plan`, returning the moves whose bytes the caller must copy on
-    /// the GPU (source range, destination range, per kind).
+    /// Apply `plan`, invalidating moved layers for upload at their new offsets.
+    /// Returns the applied moves for scheduling and diagnostics, not GPU copies.
     pub fn apply_compaction(
         &mut self,
         plan: &CompactionPlan<LayerKey>,
@@ -575,10 +667,11 @@ impl SlabRegistry {
             let generation = self.allocator.generation(key);
             let entry = self.entries.get_mut(&key).expect("key came from entries");
             entry.slabs = slabs;
-            // The caller copies every moved range on the GPU this frame, so
-            // moved layers stay resident even though apply_compaction bumped
-            // their generations.
-            entry.uploaded_generation = generation;
+            // Preserve existing invalidation, and require moved layers to
+            // upload their retained data before they can be drawn again.
+            if entry.uploaded_generation != generation {
+                entry.uploaded_generation = None;
+            }
         }
 
         copies
@@ -715,30 +808,34 @@ pub(crate) fn instance_stride(kind: SlabKind) -> u64 {
 const INITIAL_KIND_BUFFER_ELEMENTS: u64 = 1024;
 const INITIAL_TRANSFORM_SLOTS: u32 = 128;
 
-pub(crate) struct SlabGpuBuffers<G: Gpu> {
-    kinds: [G::Buffer; SlabKind::COUNT],
-    transforms: G::Buffer,
+pub(crate) struct SlabGpuBuffers {
+    kinds: [wgpu::Buffer; SlabKind::COUNT],
+    transforms: wgpu::Buffer,
     /// Dynamic-offset stride of one transform slot: `max(alignment, 64)`.
     pub transform_slot_stride: u64,
 }
 
-impl<G: Gpu> SlabGpuBuffers<G> {
-    pub fn new(gpu: &G, min_uniform_offset_alignment: u32) -> Self {
+impl SlabGpuBuffers {
+    pub fn new(device: &wgpu::Device, min_uniform_offset_alignment: u32) -> Self {
         let transform_slot_stride = (min_uniform_offset_alignment as u64)
             .max(std::mem::size_of::<GpuLayerTransform>() as u64);
         let kinds = std::array::from_fn(|index| {
             let kind = SlabKind::ALL[index];
-            gpu.create_buffer(
-                "layer slab buffer",
-                INITIAL_KIND_BUFFER_ELEMENTS * instance_stride(kind),
-                BufferUsage::STORAGE | BufferUsage::COPY_DST | BufferUsage::COPY_SRC,
-            )
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("layer slab buffer"),
+                size: INITIAL_KIND_BUFFER_ELEMENTS * instance_stride(kind),
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            })
         });
-        let transforms = gpu.create_buffer(
-            "layer slab transforms",
-            transform_slot_stride * INITIAL_TRANSFORM_SLOTS as u64,
-            BufferUsage::UNIFORM | BufferUsage::COPY_DST,
-        );
+        let transforms = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("layer slab transforms"),
+            size: transform_slot_stride * INITIAL_TRANSFORM_SLOTS as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         SlabGpuBuffers {
             kinds,
             transforms,
@@ -746,41 +843,50 @@ impl<G: Gpu> SlabGpuBuffers<G> {
         }
     }
 
-    pub fn kind_buffer(&self, kind: SlabKind) -> &G::Buffer {
+    pub fn kind_buffer(&self, kind: SlabKind) -> &wgpu::Buffer {
         &self.kinds[kind.index()]
     }
 
-    pub fn transforms_buffer(&self) -> &G::Buffer {
+    pub fn transforms_buffer(&self) -> &wgpu::Buffer {
         &self.transforms
     }
 
     /// Grow `kind`'s buffer to fit `elements`. Returns whether it was
     /// recreated (contents lost).
-    pub fn ensure_kind_capacity(&mut self, gpu: &G, kind: SlabKind, elements: u32) -> bool {
+    pub fn ensure_kind_capacity(
+        &mut self,
+        device: &wgpu::Device,
+        kind: SlabKind,
+        elements: u32,
+    ) -> bool {
         let needed = elements as u64 * instance_stride(kind);
-        if G::buffer_size(&self.kinds[kind.index()]) >= needed {
+        if self.kinds[kind.index()].size() >= needed {
             return false;
         }
-        self.kinds[kind.index()] = gpu.create_buffer(
-            "layer slab buffer",
-            (needed * 2).max(INITIAL_KIND_BUFFER_ELEMENTS * instance_stride(kind)),
-            BufferUsage::STORAGE | BufferUsage::COPY_DST | BufferUsage::COPY_SRC,
-        );
+        self.kinds[kind.index()] = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("layer slab buffer"),
+            size: (needed * 2).max(INITIAL_KIND_BUFFER_ELEMENTS * instance_stride(kind)),
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
         true
     }
 
     /// Grow the transform uniform to fit `slots`. Returns whether it was
     /// recreated (all slot contents lost).
-    pub fn ensure_transform_capacity(&mut self, gpu: &G, slots: u32) -> bool {
+    pub fn ensure_transform_capacity(&mut self, device: &wgpu::Device, slots: u32) -> bool {
         let needed = self.transform_slot_stride * slots.max(2) as u64;
-        if G::buffer_size(&self.transforms) >= needed {
+        if self.transforms.size() >= needed {
             return false;
         }
-        self.transforms = gpu.create_buffer(
-            "layer slab transforms",
-            needed * 2,
-            BufferUsage::UNIFORM | BufferUsage::COPY_DST,
-        );
+        self.transforms = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("layer slab transforms"),
+            size: needed * 2,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         true
     }
 }
@@ -976,6 +1082,19 @@ mod tests {
     }
 
     #[test]
+    fn rejected_upload_recovers_with_new_content() {
+        let mut registry = SlabRegistry::new();
+        let counts = counts_of(&[(SlabKind::PolySprites, 5)]);
+        registry.plan_sync(KEY, 1, counts).unwrap();
+        registry.reject_upload(KEY);
+        assert!(registry.is_awaiting_same_content(KEY, 1));
+        assert!(!registry.is_awaiting_same_content(KEY, 2));
+        assert!(registry.take_rerecord_requests().contains(&KEY));
+        assert_eq!(registry.plan_sync(KEY, 2, counts).unwrap(), SyncPlan::UploadAllOccupied);
+        assert!(!registry.is_awaiting_rerecord(KEY));
+    }
+
+    #[test]
     fn poisoned_entries_skip_until_token_changes() {
         let mut registry = SlabRegistry::new();
         registry
@@ -990,6 +1109,8 @@ mod tests {
         }
 
         assert!(registry.is_awaiting_rerecord(KEY));
+        assert!(registry.is_awaiting_same_content(KEY, 1));
+        assert!(!registry.is_awaiting_same_content(KEY, 2));
         // Same token cannot clear the flag: stale tile ids must not re-upload.
         let plan = registry
             .plan_sync(KEY, 1, counts_of(&[(SlabKind::PolySprites, 5)]))
@@ -1103,6 +1224,16 @@ mod tests {
         let recycled = table.slot_for(OTHER);
         assert_eq!(recycled, first);
         assert_eq!(table.slot_value(recycled).translate, [0.0, 0.0]);
+
+        // The GPU copy still holds [12, -3]: a new owner at the identity
+        // translate (a texture bake) must still get it written.
+        table.set_translate(OTHER, [0.0, 0.0]);
+        let dirty = table.drain_dirty();
+        assert_eq!(
+            dirty,
+            vec![(recycled, GpuLayerTransform::default())],
+            "a recycled slot must be rewritten even when its new value equals the reset value"
+        );
     }
 
     // -----------------------------------------------------------------
@@ -1253,7 +1384,7 @@ mod tests {
     }
 
     #[test]
-    fn compaction_preserves_residency_for_copied_ranges() {
+    fn compaction_requires_upload_for_moved_ranges() {
         let mut registry = SlabRegistry::new();
         // Big enough to clear should_compact's minimum-arena floor (16 Ki
         // elements): three 8 Ki-class reservations, then free the middle one.
@@ -1275,11 +1406,13 @@ mod tests {
         assert_eq!(dst.base, MIN_CLASS * 128);
         assert_eq!(src.count, dst.count);
 
-        // Residency survived: the copied layer reads Clean despite the
-        // allocator bumping generations.
+        // The moved layer must upload at its new offset, even with the same
+        // content token. An unmoved resident layer needs no upload.
         let moved_slabs = registry.entry_slabs(LayerKey(99)).unwrap();
         assert_eq!(moved_slabs.slab(SlabKind::Quads).base, dst.base);
+        assert_eq!(registry.plan_sync(LayerKey(99), 1, big).unwrap(), SyncPlan::UploadAllOccupied);
         assert_eq!(registry.plan_sync(LayerKey(99), 1, big).unwrap(), SyncPlan::Clean);
+        assert_eq!(registry.plan_sync(KEY, 1, big).unwrap(), SyncPlan::Clean);
     }
 
     #[test]

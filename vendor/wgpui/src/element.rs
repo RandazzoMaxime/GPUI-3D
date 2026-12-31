@@ -34,7 +34,7 @@
 use crate::{
     App, ArenaBox, AvailableSpace, Bounds, ContentMask, Context, DispatchNodeId, DrawPhase, ElementId,
     FocusHandle, InspectorElementId, LayoutId, Pixels, Point, ReconcileKey, SharedString, Size, Style,
-    Window, util::FluentBuilder, with_element_arena,
+    Window, util::FluentBuilder, with_element_arena, ElementArenaScope,
 };
 use derive_more::{Deref, DerefMut};
 use std::{
@@ -49,6 +49,10 @@ use std::{
 /// You can create custom elements by implementing this trait, see the module-level documentation
 /// for more details.
 pub trait Element: 'static + IntoElement {
+    /// Optional accessibility role used by compatibility components.
+    fn a11y_role(&self) -> Option<crate::Role> { None }
+    /// Populate compatibility accessibility metadata when supported.
+    fn write_a11y_info(&self, _node: &mut crate::accesskit::Node) {}
     /// The type of state returned from [`Element::request_layout`]. A mutable reference to this state is subsequently
     /// provided to [`Element::prepaint`] and [`Element::paint`].
     type RequestLayoutState: 'static;
@@ -290,6 +294,17 @@ impl<C: RenderOnce> Element for Component<C> {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         window.with_global_id(ElementId::Name(type_name::<C>().into()), |_, window| {
+            // Like the id'd elements counted in `Drawable::request_layout`,
+            // each component copies the whole id path once per phase.
+            crate::render_stats::count("frame: component global ids");
+            crate::render_stats::add(
+                "frame: component global ids, id stack depth (sum)",
+                window.element_id_stack.len() as u64,
+            );
+            // Redundant inside `Window::draw`, whose scope is already visible
+            // to every gpui copy, including plugin DLLs; kept so rendering a
+            // component always targets this `App`'s arena.
+            let _arena_scope = ElementArenaScope::enter(cx.element_arena());
             let mut element = self
                 .component
                 .take()
@@ -487,8 +502,18 @@ impl<E: Element> Drawable<E> {
         match mem::take(&mut self.phase) {
             ElementDrawPhase::Start => {
                 crate::render_stats::count("frame: element tree nodes");
+                crate::render_stats::count_tagged("element: ", type_name::<E>());
                 let global_id = self.element.id().map(|element_id| {
                     window.element_id_stack.push(element_id);
+                    // Building a `GlobalElementId` copies the whole id path,
+                    // and every element-state lookup hashes it again, so the
+                    // per-element cost grows with tree depth. Mean depth is
+                    // `...id stack depth (sum)` / `...id'd elements`.
+                    crate::render_stats::count("frame: id'd elements");
+                    crate::render_stats::add(
+                        "frame: id'd elements, id stack depth (sum)",
+                        window.element_id_stack.len() as u64,
+                    );
                     GlobalElementId(Arc::from(&*window.element_id_stack))
                 });
 
@@ -567,12 +592,16 @@ impl<E: Element> Drawable<E> {
                 mut request_layout,
                 ..
             } => {
+                crate::render_stats::count("frame: elements prepainted");
                 if let Some(element_id) = self.element.id() {
                     window.element_id_stack.push(element_id);
                     debug_assert_eq!(&*global_id.as_ref().unwrap().0, &*window.element_id_stack);
                 }
 
                 let bounds = window.layout_bounds(layout_id);
+                if let Some(element_id) = self.element.id() {
+                    window.last_element_bounds.insert(element_id, bounds);
+                }
                 let node_id = window.next_frame.dispatch_tree.push_node();
 
                 #[cfg(feature = "flamegraph")]
@@ -642,6 +671,7 @@ impl<E: Element> Drawable<E> {
                 mut prepaint,
                 ..
             } => {
+                crate::render_stats::count("frame: elements painted");
                 if let Some(element_id) = self.element.id() {
                     window.element_id_stack.push(element_id);
                     debug_assert_eq!(&*global_id.as_ref().unwrap().0, &*window.element_id_stack);
@@ -655,6 +685,28 @@ impl<E: Element> Drawable<E> {
                     crate::SpanCategory::ElementPaint,
                     flamegraph_element_attribution::<E>(global_id.as_ref(), inspector_id.as_ref()),
                 );
+
+                if let Some(role) = self.element.a11y_role()
+                    && let Some(element) = &global_id
+                {
+                    let mut metadata = crate::accesskit::Node::default();
+                    self.element.write_a11y_info(&mut metadata);
+                    let id = window.with_element_state(element, |id, _| {
+                        let id = id.unwrap_or_else(crate::accessibility::next_control_id);
+                        (id, id)
+                    });
+                    window.next_frame.accessible_controls.push(crate::accessibility::AccessibleControl {
+                        id,
+                        element: element.clone(),
+                        role,
+                        metadata,
+                        properties: None,
+                        bounds: bounds.intersect(&window.content_mask().bounds),
+                        focus: None,
+                        listeners: Vec::new(),
+                        action_listeners: Vec::new(),
+                    });
+                }
 
                 self.element.paint(
                     global_id.as_ref(),

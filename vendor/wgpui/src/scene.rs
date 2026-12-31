@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, Hsla, LayerId,
     LayerKey, Pixels, Point, Radians, ScaledPixels, Size, TextColor, bounds_tree::BoundsTree,
-    layer::LayerItem, point,
+    layer::LayerItem, platform::cross::surface_registry::SurfaceId, point,
 };
 use std::{
     fmt::Debug,
@@ -16,9 +16,6 @@ use std::{
 };
 use crate::platform::cross::slab::SlabKind;
 use crate::scene_pack::PackedLayer;
-
-#[allow(non_camel_case_types, unused)]
-pub(crate) type PathVertex_ScaledPixels = PathVertex<ScaledPixels>;
 
 pub(crate) type DrawOrder = u32;
 
@@ -122,6 +119,14 @@ pub(crate) struct Scene {
     /// recording buffer, so that an enclosing recorder still learns it was
     /// nested here and can replay it by reference next time.
     capture_stack: Vec<(LayerKey, Option<Vec<LayerItem>>)>,
+    /// A clip for what is drawn this frame that the recording layer does not
+    /// share (#96). An overscroll buffer's record pass paints margin rows under
+    /// a widened, ancestor-unclamped mask so they bake into its texture, but
+    /// the same primitives are also drawn inline on the record frame. Without
+    /// this they paint past the scroller's real viewport on record frames only,
+    /// and whatever sits next to the scroller flickers. Captured items keep the
+    /// widened mask; only the inline copy is clipped.
+    display_clip_stack: Vec<Bounds<ScaledPixels>>,
     pub(crate) shadows: Vec<Shadow>,
     pub(crate) backdrop_filters: Vec<BackdropFilter>,
     pub(crate) filter_boundaries: Vec<FilterBoundary>,
@@ -136,6 +141,11 @@ pub(crate) struct Scene {
     /// resolves each against its own registry at draw time — the scene never
     /// holds GPU state, only the marker plus the packed bytes that back it.
     pub(crate) layer_slab_spans: Vec<LayerSlabSpan>,
+    /// Identifies the finished contents of the flat primitive arrays: a new
+    /// value from every [`Scene::finish`], zero while the scene is being
+    /// built. The renderer keeps the GPU copy of a scene it has already
+    /// uploaded, so presenting it again uploads nothing.
+    pub(crate) generation: u64,
 }
 
 impl Default for Scene {
@@ -151,6 +161,7 @@ impl Default for Scene {
             }],
             clip_stack: Vec::new(),
             capture_stack: Vec::new(),
+            display_clip_stack: Vec::new(),
             shadows: Vec::new(),
             backdrop_filters: Vec::new(),
             filter_boundaries: Vec::new(),
@@ -161,6 +172,7 @@ impl Default for Scene {
             polychrome_sprites: Vec::new(),
             surfaces: Vec::new(),
             layer_slab_spans: Vec::new(),
+            generation: 0,
         }
     }
 }
@@ -180,6 +192,7 @@ impl Scene {
         });
         self.clip_stack.clear();
         self.capture_stack.clear();
+        self.display_clip_stack.clear();
         self.paths.clear();
         self.shadows.clear();
         self.backdrop_filters.clear();
@@ -190,6 +203,7 @@ impl Scene {
         self.polychrome_sprites.clear();
         self.surfaces.clear();
         self.layer_slab_spans.clear();
+        self.generation = 0;
     }
 
     pub fn len(&self) -> usize {
@@ -326,6 +340,28 @@ impl Scene {
     /// captured — in paint order, carrying layer-local draw orders — if it was
     /// recording.
     pub fn end_layer(&mut self) -> Option<Vec<LayerItem>> {
+        self.end_layer_with_parent_reference(true)
+    }
+
+    /// Re-register a nested layer whose paint walk was skipped by retained
+    /// instance replay. This reserves its entry order in the active parent
+    /// scope and records the nested reference, without replaying its content.
+    pub(crate) fn push_retained_nested_layer(
+        &mut self,
+        key: LayerKey,
+        bounds: Bounds<ScaledPixels>,
+    ) {
+        self.begin_layer(key, bounds, false);
+        let _ = self.end_layer();
+    }
+
+    pub(crate) fn end_layer_texture_bake(&mut self) {
+        // A bake is an offscreen side effect of recording the child, whose
+        // visible layer reference was already captured by the parent.
+        self.end_layer_with_parent_reference(false);
+    }
+
+    fn end_layer_with_parent_reference(&mut self, retain_in_parent: bool) -> Option<Vec<LayerItem>> {
         let (key, items) = self
             .capture_stack
             .pop()
@@ -335,7 +371,7 @@ impl Scene {
         // its primitives would merge two local order spaces into one and
         // silently reorder them, and it would also defeat the nested layer's
         // own independent invalidation.
-        if let Some((_, Some(parent_items))) = self.capture_stack.last_mut() {
+        if retain_in_parent && let Some((_, Some(parent_items))) = self.capture_stack.last_mut() {
             parent_items.push(LayerItem::Nested(key));
         }
         items
@@ -344,15 +380,18 @@ impl Scene {
     /// Re-emit a retained primitive, keeping the layer-local order it was
     /// recorded with.
     ///
-    /// This is the saving the whole phase is for: no `BoundsTree` insert, and
-    /// no re-derivation of z from whatever else happens to be painted this
-    /// frame.
+    /// This preserves the layer-local z order from its recording. Registering
+    /// the retained bounds at that same order keeps later nested scopes and
+    /// primitives in this scope aware of what was replayed without deriving a
+    /// new z order from this frame's paint sequence.
     pub fn push_retained(&mut self, primitive: &Primitive) {
         let mut primitive = primitive.clone();
         let bounds = primitive
             .bounds()
             .intersect(&primitive.content_mask().bounds);
         let order = self.note_order(primitive_order(&primitive), bounds);
+        let scope = self.active_scope();
+        self.scopes[scope].tree.insert_at_order(bounds, order);
         set_primitive_order(&mut primitive, order);
         // Path ids are indices into `self.paths`, so they mean nothing outside
         // the scene being built and have to be reassigned on every replay.
@@ -508,6 +547,7 @@ impl Scene {
     }
 
     pub fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
+        self.generation = 0;
         let mut primitive = primitive.into();
         let clipped_bounds = primitive
             .bounds()
@@ -550,17 +590,48 @@ impl Scene {
             }
         };
         let order = self.note_order(order, extent);
+        if let Primitive::FilterBoundary(boundary) = &primitive
+            && !boundary.is_start
+        {
+            // Content after the group that overlaps none of it would otherwise
+            // reuse an order inside its range and be painted into it.
+            self.scopes[scope].tree.set_order_floor(order + 1);
+        }
         set_primitive_order(&mut primitive, order);
         if let Primitive::Path(path) = &mut primitive {
             path.id = PathId(self.paths.len());
         }
         count_primitive(&primitive);
-        self.push_to_array(&primitive);
         if let Some((_, Some(items))) = self.capture_stack.last_mut() {
             items.push(LayerItem::Primitive(primitive.clone()));
         }
+        if let Some(display_clip) = self.display_clip_stack.last().copied() {
+            let mask = primitive.content_mask_mut();
+            mask.bounds = mask.bounds.intersect(&display_clip);
+            let visible = primitive.bounds().intersect(&primitive.content_mask().bounds);
+            if visible.is_empty() && !is_filter_boundary {
+                // Margin-only content belongs to the layer's texture, not to
+                // this frame's screen.
+                return;
+            }
+        }
+        self.push_to_array(&primitive);
         self.paint_operations
             .push(PaintOperation::Primitive(primitive));
+    }
+
+    /// Clip what is drawn inline to `clip`, without narrowing what an enclosing
+    /// recording layer captures, until the matching [`Self::pop_display_clip`].
+    pub(crate) fn push_display_clip(&mut self, clip: Bounds<ScaledPixels>) {
+        let clip = match self.display_clip_stack.last() {
+            Some(outer) => clip.intersect(outer),
+            None => clip,
+        };
+        self.display_clip_stack.push(clip);
+    }
+
+    pub(crate) fn pop_display_clip(&mut self) {
+        self.display_clip_stack.pop();
     }
 
     /// Append `primitive` to the array for its kind, without touching its order.
@@ -596,7 +667,8 @@ impl Scene {
                     self.note_order(local_order, span.reservation_bounds);
                     span.order_scope = scope;
                     span.local_order = local_order;
-                    self.layer_slab_spans.push(span);
+                    self.layer_slab_spans.push(span.clone());
+                    self.paint_operations.push(PaintOperation::LayerSlab(span));
                 }
             }
         }
@@ -612,7 +684,7 @@ impl Scene {
     /// everything painted before the layer in its parent, and below everything
     /// the parent painted afterwards that overlaps it.
     fn resolve_orders(&mut self) {
-        profiling::scope!("wgpui: resolve_orders");
+        wgpui_scope!("wgpui: resolve_orders");
         fn assign(scopes: &mut Vec<OrderScope>, index: usize, counter: &mut DrawOrder) {
             let max_local = scopes[index].max_local;
             // Taken out so the recursive call can borrow `scopes` mutably;
@@ -710,7 +782,7 @@ impl Scene {
     }
 
     pub fn finish(&mut self) {
-        profiling::scope!("wgpui: scene finish");
+        wgpui_scope!("wgpui: scene finish");
         let _t = crate::render_stats::scope("frame: scene finish");
         debug_assert_eq!(
             self.scope_stack.len(),
@@ -736,9 +808,9 @@ impl Scene {
         self.paths.sort_by_key(|path| path.order);
         self.underlines.sort_by_key(|underline| underline.order);
         self.monochrome_sprites
-            .sort_by_key(|sprite| (sprite.order, sprite.tile.tile_id));
+            .sort_by_key(|sprite| sprite.order);
         self.polychrome_sprites
-            .sort_by_key(|sprite| (sprite.order, sprite.tile.tile_id));
+            .sort_by_key(|sprite| sprite.order);
         self.surfaces.sort_by_key(|surface| surface.order);
         self.backdrop_filters.sort_by_key(|filter| filter.order);
         // Markers normally get distinct, monotonically-increasing orders (children overlap
@@ -749,6 +821,9 @@ impl Scene {
             .sort_by_key(|boundary| (boundary.order, !boundary.is_start));
         self.layer_slab_spans
             .sort_by_key(|span| span.order);
+        // One sequence shared by every copy of this crate, so two scenes never
+        // carry the same value into a shared GPU context.
+        self.generation = crate::shared_runtime::next_surface_id();
     }
 
     // Production draws through `frame_batches`; this remains the legacy
@@ -839,8 +914,7 @@ pub(crate) enum SceneBatch<'a> {
 
 pub(crate) struct FrameBatchIterator<'a> {
     legacy: BatchIterator<'a>,
-    /// Head-of-line legacy batches waiting to be yielded, plus any tails
-    /// produced when a span splits a same-kind batch around its position.
+    /// Spans waiting to be yielded after the head of the batch they split.
     queued: std::collections::VecDeque<SceneBatch<'a>>,
     pending: Option<PrimitiveBatch<'a>>,
     next_span: usize,
@@ -943,6 +1017,20 @@ fn split_batch_at<'a>(
     }
 }
 
+fn batch_is_empty(batch: &PrimitiveBatch<'_>) -> bool {
+    match batch {
+        PrimitiveBatch::Shadows(items) => items.is_empty(),
+        PrimitiveBatch::Quads(items) => items.is_empty(),
+        PrimitiveBatch::Paths(items) => items.is_empty(),
+        PrimitiveBatch::Underlines(items) => items.is_empty(),
+        PrimitiveBatch::MonochromeSprites { sprites, .. } => sprites.is_empty(),
+        PrimitiveBatch::PolychromeSprites { sprites, .. } => sprites.is_empty(),
+        PrimitiveBatch::Surfaces(items) => items.is_empty(),
+        PrimitiveBatch::BackdropFilters(items) => items.is_empty(),
+        PrimitiveBatch::FilterBoundary(_) => false,
+    }
+}
+
 impl<'a> FrameBatchIterator<'a> {
     fn batch_lead_order(batch: &PrimitiveBatch<'a>) -> Option<DrawOrder> {
         match batch {
@@ -988,7 +1076,12 @@ impl<'a> Iterator for FrameBatchIterator<'a> {
                     // it never ties with surrounding content. When it lands
                     // strictly inside a same-kind batch, the batch splits
                     // around it so every element draws at its own position.
-                    let lead = Self::batch_lead_order(&batch);
+                    let lead = match batch {
+                        PrimitiveBatch::FilterBoundary(boundary) => {
+                            self.scene.filter_boundaries.get(boundary).map(|b| b.order)
+                        }
+                        _ => Self::batch_lead_order(&batch),
+                    };
                     if lead.is_none_or(|lead| lead >= span_order) {
                         self.next_span += 1;
                         self.pending = Some(batch);
@@ -996,13 +1089,32 @@ impl<'a> Iterator for FrameBatchIterator<'a> {
                     }
                     let (head, tail) =
                         split_batch_at(batch, span_order, &self.scene.filter_boundaries);
-                    self.next_span += 1;
-                    self.queued.push_back(SceneBatch::LayerSlab(index));
-                    if let Some(tail) = tail {
-                        self.queued.push_back(SceneBatch::Primitives(tail));
-                    }
-                    if let Some(head) = head {
-                        return Some(SceneBatch::Primitives(head));
+                    match tail.filter(|tail| !batch_is_empty(tail)) {
+                        // The whole batch draws below the span, but so may the
+                        // next batch of another kind: the legacy iterator only
+                        // ends a batch where another kind's next element is
+                        // lower. The span waits for the next comparison.
+                        // Emitting it here drew later-ordered content (a
+                        // panel's image, the scrollbar over its own list)
+                        // underneath a composited layer on composite frames
+                        // only, so it blinked against record frames.
+                        None => {
+                            if let Some(head) = head {
+                                return Some(SceneBatch::Primitives(head));
+                            }
+                        }
+                        // Part of the batch is at or above the span, so every
+                        // other kind's remaining content is too: the span
+                        // goes exactly here. The tail goes back to pending,
+                        // so the next span can split it again.
+                        Some(tail) => {
+                            self.next_span += 1;
+                            self.queued.push_back(SceneBatch::LayerSlab(index));
+                            self.pending = Some(tail);
+                            if let Some(head) = head.filter(|head| !batch_is_empty(head)) {
+                                return Some(SceneBatch::Primitives(head));
+                            }
+                        }
                     }
                 }
                 (Some(batch), None) => return Some(SceneBatch::Primitives(batch)),
@@ -1132,6 +1244,47 @@ impl Primitive {
             Primitive::FilterBoundary(boundary) => &boundary.content_mask,
         }
     }
+
+    fn content_mask_mut(&mut self) -> &mut ContentMask<ScaledPixels> {
+        match self {
+            Primitive::Shadow(shadow) => &mut shadow.content_mask,
+            Primitive::Quad(quad) => &mut quad.content_mask,
+            Primitive::Path(path) => &mut path.content_mask,
+            Primitive::Underline(underline) => &mut underline.content_mask,
+            Primitive::MonochromeSprite(sprite) => &mut sprite.content_mask,
+            Primitive::PolychromeSprite(sprite) => &mut sprite.content_mask,
+            Primitive::Surface(surface) => &mut surface.content_mask,
+            Primitive::BackdropFilter(filter) => &mut filter.content_mask,
+            Primitive::FilterBoundary(boundary) => &mut boundary.content_mask,
+        }
+    }
+}
+
+/// Where `primitive` lands in the renderer's draw stream relative to others
+/// of the same scope: by draw order, then by kind at an equal order (the
+/// batch iterator's rule — every quad of an order draws before that order's
+/// paths, text and surfaces). Equal keys draw in paint order.
+///
+/// Paint order alone is *not* draw order: inside a clip group (a text line,
+/// a scrollbar) everything shares one order, so a quad painted after text
+/// still draws beneath it. Anything that reasons about what is on top (the
+/// occlusion pass) must use this key.
+pub(crate) fn draw_key(primitive: &Primitive) -> (DrawOrder, PrimitiveKind) {
+    let kind = match primitive {
+        Primitive::Shadow(_) => PrimitiveKind::Shadow,
+        Primitive::Quad(_) => PrimitiveKind::Quad,
+        Primitive::Path(_) => PrimitiveKind::Path,
+        Primitive::Underline(_) => PrimitiveKind::Underline,
+        Primitive::MonochromeSprite(_) => PrimitiveKind::MonochromeSprite,
+        Primitive::PolychromeSprite(_) => PrimitiveKind::PolychromeSprite,
+        Primitive::Surface(_) => PrimitiveKind::Surface,
+        Primitive::BackdropFilter(_) => PrimitiveKind::BackdropFilter,
+        Primitive::FilterBoundary(boundary) if boundary.is_start => {
+            PrimitiveKind::FilterBoundaryStart
+        }
+        Primitive::FilterBoundary(_) => PrimitiveKind::FilterBoundaryEnd,
+    };
+    (primitive_order(primitive), kind)
 }
 
 fn primitive_order(primitive: &Primitive) -> DrawOrder {
@@ -1730,11 +1883,6 @@ impl From<PolychromeSprite> for Primitive {
     }
 }
 
-/// An opaque identifier for a registered 3D surface (external content composited by GPUI).
-/// GPUI-3D : indépendant du backend de rendu.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct SurfaceId(pub(crate) u64);
-
 /// The backing content for a painted surface.
 #[derive(Clone, Debug)]
 pub(crate) enum SurfaceContent {
@@ -1744,7 +1892,10 @@ pub(crate) enum SurfaceContent {
     /// samples it from its layer-texture cache; the surface's bounds select
     /// the sub-rect (the texture covers the layer's buffer extent) and the
     /// content mask clips to the layer's visible rect.
-    Layer(LayerId),
+    /// The key names the layer to re-record if its texture is missing, and
+    /// the token is the content generation the texture must hold: a bake that
+    /// never reached the renderer leaves an older one there.
+    Layer(LayerId, LayerKey, u64),
 }
 
 /// Renderer-side target carried by a texture-retained layer's slab spans
@@ -1770,9 +1921,6 @@ pub(crate) struct PaintSurface {
     pub order: DrawOrder,
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
-    /// Silhouette arrondie appliquee au masque. Zero = rectangle net, le
-    /// comportement de toute surface qui n'en demande pas.
-    pub corner_radii: Corners<ScaledPixels>,
     pub content: SurfaceContent,
 }
 
@@ -1951,8 +2099,185 @@ mod tests {
     use super::*;
     use crate::{Point, Size};
 
+    #[test]
+    fn texture_bake_does_not_duplicate_the_parents_child_reference() {
+        let mut scene = Scene::default();
+        let parent = LayerKey(10);
+        let child = LayerKey(11);
+        scene.begin_layer(parent, full_bounds(), true);
+        scene.begin_layer(child, full_bounds(), true);
+        scene.end_layer();
+        scene.begin_layer(child, full_bounds(), false);
+        scene.end_layer_texture_bake();
+        let items = scene.end_layer().expect("recorded parent");
+        assert_eq!(items.len(), 1);
+        assert!(matches!(items[0], LayerItem::Nested(key) if key == child));
+    }
+
     fn sp(value: f32) -> ScaledPixels {
         ScaledPixels(value)
+    }
+
+    /// A layer composited through the legacy path re-emits its primitives with the
+    /// local orders they were recorded with, without registering them in the
+    /// scope's bounds tree. A nested layer entering that scope must still land
+    /// above everything the parent re-emitted before it, and below what it
+    /// re-emits after.
+    #[test]
+    fn a_nested_layer_in_a_legacy_composite_sorts_between_its_parents_primitives() {
+        let parent = LayerKey(20);
+        let child = LayerKey(21);
+        let area = |size: f32| Bounds {
+            origin: Point { x: sp(0.0), y: sp(0.0) },
+            size: Size { width: sp(size), height: sp(size) },
+        };
+
+        // Recorded: the parent paints its background, the child paints over it,
+        // then the parent paints its border over both.
+        let mut recording = Scene::default();
+        recording.begin_layer(parent, area(100.0), true);
+        recording.insert_primitive(quad_at(area(100.0)));
+        recording.insert_primitive(quad_at(area(100.0)));
+        recording.begin_layer(child, area(80.0), true);
+        recording.insert_primitive(quad_at(area(60.0)));
+        let child_items = recording.end_layer().expect("recorded child");
+        recording.insert_primitive(quad_at(area(40.0)));
+        let parent_items = recording.end_layer().expect("recorded parent");
+
+        // Composited the legacy way.
+        let mut legacy = Scene::default();
+        legacy.begin_layer(parent, area(100.0), false);
+        for item in &parent_items {
+            match item {
+                LayerItem::Primitive(primitive) => legacy.push_retained(primitive),
+                LayerItem::Nested(_) => {
+                    legacy.begin_layer(child, area(80.0), false);
+                    for item in &child_items {
+                        if let LayerItem::Primitive(primitive) = item {
+                            legacy.push_retained(primitive);
+                        }
+                    }
+                    legacy.end_layer();
+                }
+            }
+        }
+        legacy.end_layer();
+        legacy.finish();
+
+        // Draw order is quad order after `finish`; sizes identify the quads.
+        let drawn: Vec<f32> = legacy
+            .quads
+            .iter()
+            .map(|quad| quad.bounds.size.width.0)
+            .collect();
+        assert_eq!(
+            drawn,
+            vec![100.0, 100.0, 60.0, 40.0],
+            "the parent's background, then the nested layer, then the parent's border"
+        );
+    }
+
+    /// Reconciled children skip their paint walk. Re-registering their nested
+    /// layer reference must still reserve an entry order in the recording
+    /// parent's tree so later siblings stay above the nested layer on replay.
+    #[test]
+    fn a_reused_nested_layer_reserves_order_before_later_parent_primitives() {
+        let parent = LayerKey(30);
+        let child = LayerKey(31);
+        let area = |size: f32| Bounds {
+            origin: Point { x: sp(0.0), y: sp(0.0) },
+            size: Size { width: sp(size), height: sp(size) },
+        };
+
+        let mut child_recording = Scene::default();
+        child_recording.begin_layer(child, area(80.0), true);
+        child_recording.insert_primitive(quad_at(area(60.0)));
+        let child_items = child_recording.end_layer().expect("recorded child");
+
+        // The child's paint is skipped on this parent record, as it is for a
+        // reconciled ElementInstance. Opening and closing its scope reserves
+        // the same parent-local entry order without duplicating child content.
+        let mut recording = Scene::default();
+        recording.begin_layer(parent, area(100.0), true);
+        recording.insert_primitive(quad_at(area(100.0)));
+        recording.push_retained_nested_layer(child, area(80.0));
+        recording.insert_primitive(quad_at(area(40.0)));
+        let parent_items = recording.end_layer().expect("recorded parent");
+
+        let mut composite = Scene::default();
+        composite.begin_layer(parent, area(100.0), false);
+        for item in &parent_items {
+            match item {
+                LayerItem::Primitive(primitive) => composite.push_retained(primitive),
+                LayerItem::Nested(_) => {
+                    composite.begin_layer(child, area(80.0), false);
+                    for item in &child_items {
+                        if let LayerItem::Primitive(primitive) = item {
+                            composite.push_retained(primitive);
+                        }
+                    }
+                    let _ = composite.end_layer();
+                }
+            }
+        }
+        let _ = composite.end_layer();
+        composite.finish();
+
+        let drawn: Vec<f32> = composite
+            .quads
+            .iter()
+            .map(|quad| quad.bounds.size.width.0)
+            .collect();
+        assert_eq!(
+            drawn,
+            vec![100.0, 60.0, 40.0],
+            "the nested layer must stay between the parent's background and border"
+        );
+    }
+
+    /// A retained instance keeps its geometry, but its old local order can be
+    /// stale when preceding siblings rebuild with different bounds this frame.
+    #[test]
+    fn replayed_instance_primitives_take_order_from_the_current_paint_walk() {
+        let area = |size: f32| Bounds {
+            origin: Point { x: sp(0.0), y: sp(0.0) },
+            size: Size { width: sp(size), height: sp(size) },
+        };
+
+        let mut old_recording = Scene::default();
+        old_recording.begin_layer(LayerKey(40), area(100.0), true);
+        old_recording.insert_primitive(quad_at(area(40.0)));
+        let retained = old_recording
+            .end_layer()
+            .expect("recorded instance")
+            .into_iter()
+            .find_map(|item| match item {
+                LayerItem::Primitive(primitive) => Some(primitive),
+                LayerItem::Nested(_) => None,
+            })
+            .expect("recorded primitive");
+
+        let mut current = Scene::default();
+        current.begin_layer(LayerKey(41), area(100.0), true);
+        current.insert_primitive(quad_at(area(100.0)));
+        current.insert_primitive(quad_at(area(80.0)));
+        current.insert_primitive(quad_at(area(60.0)));
+        // This is the retained-instance replay path. Recompute only its order
+        // against the current tree; keep the recorded geometry unchanged.
+        current.insert_primitive(retained);
+        let _ = current.end_layer();
+        current.finish();
+
+        let drawn: Vec<f32> = current
+            .quads
+            .iter()
+            .map(|quad| quad.bounds.size.width.0)
+            .collect();
+        assert_eq!(
+            drawn,
+            vec![100.0, 80.0, 60.0, 40.0],
+            "a reused child must remain above siblings painted before it this frame"
+        );
     }
 
     /// All test primitives cover the same region so the bounds tree assigns strictly
@@ -2944,6 +3269,70 @@ mod slab_splice_tests {
         });
         let boundary_items = rejected.end_layer().unwrap();
         assert!(build_slab_segments(&boundary_items, [0.; 2]).is_none());
+    }
+
+    /// A slab marker with no content, reserving `bounds`.
+    fn push_empty_span(scene: &mut Scene, bounds: Bounds<ScaledPixels>, key: u64) {
+        scene.push_layer_slab_span(
+            bounds,
+            LayerKey(key),
+            1,
+            [0., 0.],
+            [0; SlabKind::COUNT],
+            Vec::new(),
+            Arc::new(PackedLayer {
+                quads: Vec::new(),
+                shadows: Vec::new(),
+                paths: Vec::new(),
+                underlines: Vec::new(),
+                mono_sprites: Vec::new(),
+                poly_sprites: Vec::new(),
+                runs: Vec::new(),
+            }),
+            None,
+        );
+    }
+
+    /// Two spans inside one quads batch: the batch's tail past the first
+    /// span still has to split at the second.
+    #[test]
+    fn a_batch_split_by_one_span_splits_again_at_the_next() {
+        let area = rect(0., 0., 400., 400.);
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad_marked(area, 1));
+        push_empty_span(&mut scene, area, 31);
+        scene.insert_primitive(quad_marked(area, 2));
+        push_empty_span(&mut scene, area, 32);
+        scene.insert_primitive(quad_marked(area, 3));
+        scene.finish();
+
+        let quad_orders: Vec<_> = scene.quads.iter().map(|quad| quad.order).collect();
+        let span_orders: Vec<_> = scene.layer_slab_spans.iter().map(|span| span.order()).collect();
+        assert!(quad_orders[0] < span_orders[0] && span_orders[0] < quad_orders[1]);
+        assert!(quad_orders[1] < span_orders[1] && span_orders[1] < quad_orders[2]);
+        crate::headless::assert_draw_order(&scene);
+    }
+
+    /// Replaying a recorded range keeps its slab markers in this frame's
+    /// paint operations, so the next frame can replay them again: a cached
+    /// view that replays twice in a row still draws its retained layer.
+    #[test]
+    fn a_replayed_span_survives_the_next_replay() {
+        let area = rect(0., 0., 400., 400.);
+        let mut recorded = Scene::default();
+        recorded.insert_primitive(quad_marked(area, 1));
+        push_empty_span(&mut recorded, area, 41);
+        recorded.finish();
+
+        let mut previous = recorded;
+        for frame in 1..=3 {
+            let mut replayed = Scene::default();
+            replayed.replay(0..previous.len(), &previous);
+            replayed.finish();
+            assert_eq!(replayed.slab_span_count(), 1, "replay {frame} kept the span");
+            assert_eq!(replayed.len(), 2, "replay {frame} recorded both operations");
+            previous = replayed;
+        }
     }
 }
 

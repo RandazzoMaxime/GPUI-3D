@@ -7,9 +7,9 @@ use std::{
 use crate::{
     AbsoluteLength, App, Background, BackgroundTag, BorderStyle, Bounds, ContentMask, Corners,
     CornersRefinement, CursorStyle, DefiniteLength, DevicePixels, Edges, EdgesRefinement, Font,
-    FontFallbacks, FontFeatures, FontStyle, FontWeight, GridLocation, Hsla, Length, Pixels, Point,
-    PointRefinement, Rgba, SharedString, Size, SizeRefinement, Styled, TextColor, TextRun, Window,
-    black, phi, point, quad, rems, size, solid_text_color,
+    FontFallbacks, FontFeatures, FontStyle, FontWeight, GridLocation, GridTrackSize, Hsla, Length,
+    Pixels, Point, PointRefinement, Rgba, SharedString, Size, SizeRefinement, Styled, TextColor,
+    TextRun, Window, black, phi, point, quad, rems, size, solid_text_color,
 };
 use collections::HashSet;
 use ordered_float::OrderedFloat;
@@ -268,13 +268,11 @@ pub struct Style {
     /// Filters applied to the content rendered behind this element (CSS `backdrop-filter`).
     pub backdrop_filter: Vec<Filter>,
 
-    /// The grid columns of this element
-    /// Equivalent to the Tailwind `grid-cols-<number>`
-    pub grid_cols: Option<u16>,
+    /// The sizes of this element's explicit grid columns.
+    pub grid_cols: Option<Vec<GridTrackSize>>,
 
-    /// The row span of this element
-    /// Equivalent to the Tailwind `grid-rows-<number>`
-    pub grid_rows: Option<u16>,
+    /// The sizes of this element's explicit grid rows.
+    pub grid_rows: Option<Vec<GridTrackSize>>,
 
     /// The grid location of this element
     pub grid_location: Option<GridLocation>,
@@ -331,10 +329,6 @@ pub struct BoxShadow {
 pub enum Filter {
     /// A gaussian blur with the given radius, in logical pixels. Maps to CSS `blur(<px>)`.
     Blur(Pixels),
-    /// Compat (voir src/compat.rs) : saturation, `1.0` = neutre.
-    /// Maps to CSS `saturate(<f32>)`. Accepté mais PAS ENCORE RENDU : les
-    /// passes de flou l'ignorent, à câbler dans le shader de composition.
-    Saturate(f32),
 }
 
 impl Filter {
@@ -346,7 +340,6 @@ impl Filter {
             .iter()
             .fold(Pixels::ZERO, |acc, filter| match filter {
                 Filter::Blur(radius) => acc.max(*radius),
-                Filter::Saturate(_) => acc,
             })
     }
 }
@@ -1406,9 +1399,7 @@ mod tests {
 
     use super::*;
 
-    use util_macros::perf;
-
-    #[perf]
+    #[test]
     fn test_basic_highlight_style_combination() {
         let style_a = HighlightStyle::default();
         let style_b = HighlightStyle::default();
@@ -1492,7 +1483,7 @@ mod tests {
         );
     }
 
-    #[perf]
+    #[test]
     fn test_combine_highlights() {
         assert_eq!(
             combine_highlights(

@@ -1,11 +1,11 @@
 [workspace]
 resolver = "2"
-members = ["shell", "GPUI-WGPU", "GPUI-METAL", "GPUI-VULKAN", "GPUI-DX12", "GPUI-OPENGL"]
-exclude = ["vendor/wgpui", "vendor/priority-threadpool"]
+members = ["native-gpu", "shell", "demos/*", "tools/check", "GPUI-WGPU", "GPUI-METAL", "GPUI-VULKAN", "GPUI-DX12", "GPUI-OPENGL"]
+exclude = ["templates", "vendor/wgpui"]
 
 # Kit à copier, pas des crates à publier.
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "0BSD"
 publish = false
@@ -14,11 +14,11 @@ publish = false
 # Sans features : chaque variante choisit son backend d'UI via le shell (`wgpu` ou natif).
 gpui = { package = "gpui-ce", path = "vendor/wgpui", default-features = false, features = ["font-kit"] }
 # Même version que le fork : un seul wgpu, donc un seul Device partagé UI / 3D. Tous ses backends.
-wgpu = { version = "=30.0.0", default-features = false, features = ["std", "metal", "vulkan", "vulkan-portability", "dx12", "gles", "wgsl"] }
+wgpu = { version = "31", default-features = false, features = ["std", "metal", "vulkan", "vulkan-portability", "dx12", "gles", "wgsl"] }
 glam = "0.30"
 bytemuck = { version = "1", features = ["derive"] }
 gpui3d-shell = { path = "shell", default-features = false }
-# D3D12 natif (GPUI-DX12, GPUI-OPENGL) + WGL (GPUI-OPENGL) : même version que wgpu-hal 30.
+# D3D12 natif (GPUI-DX12, GPUI-OPENGL) + WGL (GPUI-OPENGL) : même version que wgpu-hal 31.
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Security",
@@ -31,10 +31,6 @@ windows = { version = "0.62", features = [
     "Win32_System_LibraryLoader",
     "Win32_UI_WindowsAndMessaging",
 ] }
-
-# Copie corrigée : course fetch_add/push (jobs orphelins ⇒ timers GPUI perdus).
-[patch."https://github.com/tristanpoland/priority-threadpool"]
-priority-threadpool = { path = "vendor/priority-threadpool/crates/priority-threadpool" }
 
 [profile.dev]
 debug = "line-tables-only"

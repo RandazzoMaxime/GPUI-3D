@@ -1,30 +1,192 @@
-# Builds each variant on its own OS. Hosted runners have no GPU: rendering is
-# verified by hand with tools/bench (see docs/ARCHITECTURE.md).
+# Builds every variant on its own system, draws with it, and compares what it drew.
+#
+# Hosted runners have no GPU: Windows draws with WARP and Mesa, Linux with lavapipe, macOS
+# with the virtual machine's Metal. That proves the image, not the speed. For speed and
+# real drivers, see the `gpu` job.
 name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: "false"
 
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: windows-latest, package: gpui-wgpu }
-          - { os: windows-latest, package: gpui-vulkan }
-          - { os: windows-latest, package: gpui-dx12 }
-          - { os: windows-latest, package: gpui-opengl }
-          - { os: macos-latest, package: gpui-wgpu }
-          - { os: macos-latest, package: gpui-metal }
-    runs-on: ${{ matrix.os }}
+  lint:
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/linux
       - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - name: The volume demo reads images
+        run: cargo test -p gpui3d-shell --features wgpu,image --locked
+
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/linux
+      - uses: Swatinem/rust-cache@v2
+      # One at a time: together, Cargo would merge their features.
+      - run: cargo build -p gpui-vulkan --locked
+      - run: cargo build -p gpui-wgpu --locked
+      - run: cargo build -p gpui3d-check --locked
+      - run: cargo test -p gpui3d-native-gpu --features vulkan --locked
+      - name: Draw and compare
+        run: |
+          mkdir -p frames
+          xvfb-run -a target/debug/gpui3d-check shot target/debug/gpui-vulkan frames/linux-vulkan-native.png
+          xvfb-run -a target/debug/gpui3d-check shot target/debug/gpui-wgpu frames/linux-vulkan-wgpu.png
+          target/debug/gpui3d-check diff frames/linux-vulkan-native.png frames/linux-vulkan-wgpu.png
+      - name: Every demo draws
+        run: |
+          cargo build --locked $(printf -- '-p demo-%s ' volume postfx meadow galaxy ocean playground gallery)
+          export GPUI_BASELINE_LIMITS=1 # what a phone allows, so a phone is not the first to refuse
+          for demo in volume postfx meadow galaxy ocean playground gallery; do
+            xvfb-run -a target/debug/gpui3d-check shot target/debug/demo-$demo frames/demo-$demo.png
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: frames-linux, path: frames }
+
+  # GPUI's own tests, drawn by our Vulkan backend instead of wgpu: they catch what a frame
+  # comparison misses, such as memory wgpu clears and Vulkan does not.
+  upstream-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/linux
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: vendor/wgpui, key: upstream-tests }
+      - working-directory: vendor/wgpui
+        run: |
+          cp ../../Cargo.lock .
+          # Skipped: recovering from a lost GPU, which only wgpu builds do.
+          xvfb-run -a cargo test --lib --no-default-features --features font-kit,vulkan,test-support -- \
+            --skip device_loss_tests \
+            --skip a_lost_device_stops_drawing_and_a_new_one_takes_over \
+            --skip a_window_moved_onto_a_new_device_draws_what_a_full_render_draws
+
+  windows:
+    runs-on: windows-2022
+    env:
+      GPUI_D3D12_WARP: "1"
+    defaults:
+      run: { shell: bash }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/mesa
+      - run: cargo build -p gpui3d-check --locked
+      - name: Build each variant
+        run: for v in dx12 opengl vulkan wgpu; do cargo build -p gpui-$v --locked; done
+      - name: Test each API
+        run: |
+          for api in dx12 opengl vulkan; do
+            GPUI3D_REQUIRE_GPU=1 cargo test -p gpui3d-native-gpu --features $api --locked
+          done
+      - name: Draw and compare
+        run: |
+          mkdir -p frames
+          for v in dx12 opengl vulkan; do
+            target/debug/gpui3d-check shot target/debug/gpui-$v.exe frames/windows-$v-native.png
+          done
+          WGPU_BACKEND=dx12 target/debug/gpui3d-check shot target/debug/gpui-wgpu.exe frames/windows-dx12-wgpu.png
+          target/debug/gpui3d-check diff frames/windows-dx12-native.png frames/windows-dx12-wgpu.png
+          target/debug/gpui3d-check diff frames/windows-dx12-native.png frames/windows-opengl-native.png
+          target/debug/gpui3d-check diff frames/windows-dx12-native.png frames/windows-vulkan-native.png
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: frames-windows, path: frames }
+
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p gpui-metal --locked
+      - run: cargo build -p gpui-wgpu --locked
+      - run: cargo build -p gpui3d-check --locked
+      - run: GPUI3D_REQUIRE_GPU=1 cargo test -p gpui3d-native-gpu --features metal --locked
+      - name: Draw and compare
+        run: |
+          mkdir -p frames
+          target/debug/gpui3d-check shot target/debug/gpui-metal frames/macos-metal-native.png
+          target/debug/gpui3d-check shot target/debug/gpui-wgpu frames/macos-metal-wgpu.png
+          target/debug/gpui3d-check diff frames/macos-metal-native.png frames/macos-metal-wgpu.png
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: frames-macos, path: frames }
+
+  android:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with: { key: android }
+      - name: The SDK parts the build needs
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358" > /dev/null
+      - run: ANDROID_NDK_HOME= mobile/android/build.sh
+      - run: ANDROID_NDK_HOME= KEEP_SYMBOLS=1 ABI=x86_64 mobile/android/build.sh
+      - uses: actions/upload-artifact@v4
+        with: { name: android-apk, path: "target/android/*.apk" }
+      - name: Let the emulator use KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - name: Start it in the emulator
+        uses: reactivecircus/android-emulator-runner@v2
         with:
-          key: ${{ matrix.package }}
-      - run: cargo build -p ${{ matrix.package }} --locked
-      - if: matrix.package == 'gpui-wgpu'
-        run: cargo test -p gpui3d-shell --features wgpu --locked
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          script: bash mobile/android/smoke-test.sh target/android/demo-gallery-x86_64.apk
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: frames-android, path: frames }
+
+  ios:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with: { key: ios }
+      - run: mobile/ios/build.sh
+      - name: It also builds for a device
+        run: rustup target add aarch64-apple-ios && IPHONEOS_DEPLOYMENT_TARGET=15.0 cargo build -p demo-gallery --release --locked --target aarch64-apple-ios
+      - name: Start it in the simulator
+        run: bash mobile/ios/smoke-test.sh target/ios/demo-gallery-iphonesimulator.app
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: frames-ios, path: frames }
+
+  # A machine with a real GPU, when the repository has one: set the variable GPU_RUNNER to
+  # its labels as JSON, such as ["self-hosted","gpu"]. Never for a pull request: this
+  # repository is public, and a pull request runs whatever its author wrote.
+  gpu:
+    if: vars.GPU_RUNNER != '' && github.event_name != 'pull_request'
+    runs-on: ${{ fromJSON(vars.GPU_RUNNER) }}
+    defaults:
+      run: { shell: bash }
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash tools/gpu-check.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: frames-gpu, path: frames }

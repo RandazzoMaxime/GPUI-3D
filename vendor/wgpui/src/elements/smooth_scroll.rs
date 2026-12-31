@@ -1,6 +1,11 @@
 use crate::Pixels;
 use crate::time_ext::Instant;
 
+/// Exponential approach rate of the glide, per second.
+const SMOOTH_RATE: f32 = 45.0;
+/// Closer than this to the target (px), the glide lands on it.
+const SNAP_DISTANCE: f32 = 0.2;
+
 /// Controls how scroll motion is visually presented.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SmoothScrollMode {
@@ -23,10 +28,11 @@ pub struct SmoothScrollState {
     pub animating: bool,
     /// Timestamp of the previous animation frame.
     pub last_frame_time: Option<Instant>,
-    /// Interpolation strength used during smoothing.
+    /// How fast the glide closes the gap, per second (Mockaco's feel: a
+    /// notch settles in a tenth of a second).
     ///
     /// Higher values move faster toward the target.
-    pub smoothing_factor: f32,
+    pub rate: f32,
 }
 
 impl Default for SmoothScrollState {
@@ -37,12 +43,29 @@ impl Default for SmoothScrollState {
             target_offset: Pixels::ZERO,
             animating: false,
             last_frame_time: None,
-            smoothing_factor: 0.18,
+            rate: SMOOTH_RATE,
         }
     }
 }
 
 impl SmoothScrollState {
+    /// Cancel pending motion after a reset, resize, or scrollbar drag.
+    pub fn snap_to(&mut self, offset: Pixels) {
+        self.visual_offset = offset;
+        self.target_offset = offset;
+        self.animating = false;
+        self.last_frame_time = None;
+    }
+
+    /// Keep both ends of an in-flight animation inside the current content.
+    pub fn clamp(&mut self, minimum: Pixels, maximum: Pixels) {
+        self.visual_offset = self.visual_offset.clamp(minimum, maximum);
+        self.target_offset = self.target_offset.clamp(minimum, maximum);
+        if self.visual_offset == self.target_offset {
+            self.animating = false;
+        }
+    }
+
     /// Sets the smooth scrolling mode.
     ///
     /// Disabling smooth scrolling immediately snaps the visual
@@ -61,6 +84,9 @@ impl SmoothScrollState {
     /// If smooth scrolling is enabled, animation toward the
     /// target begins automatically.
     pub fn set_target(&mut self, target: Pixels) {
+        if self.target_offset == target {
+            return;
+        }
         self.target_offset = target;
 
         if self.mode == SmoothScrollMode::Disabled {
@@ -101,16 +127,17 @@ impl SmoothScrollState {
 
         self.last_frame_time = Some(now);
 
-        let factor = 1.0 - (1.0 - self.smoothing_factor).powf(dt * 60.0);
+        let factor = 1.0 - (-dt.max(0.0) * self.rate).exp();
 
+        let previous = self.visual_offset;
         self.visual_offset.0 += (self.target_offset.0 - self.visual_offset.0) * factor;
 
         let remaining = (self.target_offset.0 - self.visual_offset.0).abs();
 
-        if remaining < 0.5 {
+        if remaining < SNAP_DISTANCE {
             self.visual_offset = self.target_offset;
             self.animating = false;
-            return false;
+            return previous != self.visual_offset;
         }
 
         true

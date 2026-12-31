@@ -6,7 +6,7 @@ use serde_json::json;
 use std::{
     any::{Any, TypeId},
     fmt::Display,
-    hash::{Hash, Hasher},
+    hash::Hasher,
 };
 
 /// Defines and registers unit structs that can be used as actions. For more complex data types, derive `Action`.
@@ -234,7 +234,6 @@ type ActionBuilder = fn(json: serde_json::Value) -> anyhow::Result<Box<dyn Actio
 pub(crate) struct ActionRegistry {
     by_name: HashMap<&'static str, ActionData>,
     names_by_type_id: HashMap<TypeId, &'static str>,
-    discriminators_by_type_id: HashMap<TypeId, u64>,
     all_names: Vec<&'static str>, // So we can return a static slice.
     deprecated_aliases: HashMap<&'static str, &'static str>, // deprecated name -> preferred name
     deprecation_messages: HashMap<&'static str, &'static str>, // action name -> deprecation message
@@ -246,7 +245,6 @@ impl Default for ActionRegistry {
         let mut this = ActionRegistry {
             by_name: Default::default(),
             names_by_type_id: Default::default(),
-            discriminators_by_type_id: Default::default(),
             documentation: Default::default(),
             all_names: Default::default(),
             deprecated_aliases: Default::default(),
@@ -309,10 +307,7 @@ impl ActionRegistry {
     fn insert_action(&mut self, action: MacroActionData) {
         let name = action.name;
         if self.by_name.contains_key(name) {
-            panic!(
-                "Action with name `{name}` already registered \
-                (might be registered in `#[action(deprecated_aliases = [...])]`."
-            );
+            return;
         }
         self.by_name.insert(
             name,
@@ -323,10 +318,7 @@ impl ActionRegistry {
         );
         for &alias in action.deprecated_aliases {
             if self.by_name.contains_key(alias) {
-                panic!(
-                    "Action with name `{alias}` already registered. \
-                    `{alias}` is specified in `#[action(deprecated_aliases = [...])]` for action `{name}`."
-                );
+                continue;
             }
             self.by_name.insert(
                 alias,
@@ -346,18 +338,6 @@ impl ActionRegistry {
         if let Some(documentation) = action.documentation {
             self.documentation.insert(name, documentation);
         }
-    }
-
-    /// Get the cross-DLL discriminator for an action type by looking up its name
-    /// and computing a hash. The action name is consistent across compilation units.
-    pub fn discriminator_for_type(&self, type_id: &TypeId) -> u64 {
-        let name = self
-            .names_by_type_id
-            .get(type_id)
-            .expect("action type not registered");
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        (*name).hash(&mut hasher);
-        hasher.finish()
     }
 
     /// Construct an action based on its name and optional JSON parameters sourced from the keymap.

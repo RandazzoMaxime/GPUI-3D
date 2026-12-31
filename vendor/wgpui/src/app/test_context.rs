@@ -124,10 +124,47 @@ impl AppContext for TestAppContext {
 impl TestAppContext {
     /// Creates a new `TestAppContext`. Usually you can rely on `#[gpui::test]` to do this for you.
     pub fn build(dispatcher: TestDispatcher, fn_name: Option<&'static str>) -> Self {
+        Self::build_with_text_system(dispatcher, fn_name, Arc::new(crate::NoopTextSystem))
+    }
+
+    /// A `TestAppContext` whose text is shaped and rasterized for real (system
+    /// fonts), so glyphs reach the sprite atlas and a GPU renderer draws them.
+    /// Pair with [`crate::headless`] to test what actually reaches the screen.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn with_real_text_system() -> Self {
+        let dispatcher = TestDispatcher::new(StdRng::seed_from_u64(0));
+        Self::build_with_text_system(
+            dispatcher,
+            None,
+            Arc::new(crate::platform::cross::text_system::CosmicTextSystem::new()),
+        )
+    }
+
+    /// Load icons and images from `asset_source`, as an application does with
+    /// [`crate::Application::with_assets`]; a test otherwise draws none.
+    pub fn with_assets(self, asset_source: impl crate::AssetSource) -> Self {
+        let source = Arc::new(asset_source);
+        {
+            let mut app = self.app.borrow_mut();
+            app.asset_source = source.clone();
+            app.svg_renderer = crate::SvgRenderer::new(source);
+        }
+        self
+    }
+
+    fn build_with_text_system(
+        dispatcher: TestDispatcher,
+        fn_name: Option<&'static str>,
+        platform_text_system: Arc<dyn crate::PlatformTextSystem>,
+    ) -> Self {
         let arc_dispatcher = Arc::new(dispatcher.clone());
         let background_executor = BackgroundExecutor::new(arc_dispatcher.clone());
         let foreground_executor = ForegroundExecutor::new(arc_dispatcher);
-        let platform = TestPlatform::new(background_executor.clone(), foreground_executor.clone());
+        let platform = TestPlatform::with_text_system(
+            background_executor.clone(),
+            foreground_executor.clone(),
+            platform_text_system,
+        );
         let asset_source = Arc::new(());
         let http_client = http_client::FakeHttpClient::with_404_response();
         let text_system = Arc::new(TextSystem::new(platform.text_system()));
@@ -166,6 +203,11 @@ impl TestAppContext {
     /// Checks whether there have been any new path prompts received by the platform.
     pub fn did_prompt_for_new_path(&self) -> bool {
         self.test_platform.did_prompt_for_new_path()
+    }
+
+    /// Returns whether a path selection dialog is waiting for a response.
+    pub fn did_prompt_for_paths(&self) -> bool {
+        self.test_platform.did_prompt_for_paths()
     }
 
     /// returns a new `TestAppContext` re-using the same executors to interleave tasks.
@@ -323,9 +365,17 @@ impl TestAppContext {
     }
 
     /// Simulates reading from the platform clipboard.
-    /// This will return the most recent value from `write_to_clipboard`.
+    /// Returns standard representations of the most recent value from `write_to_clipboard`.
     pub fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        self.test_platform.read_from_clipboard()
+        self.test_platform.read_from_clipboard(&[])
+    }
+
+    /// Simulates reading standard content and the requested custom formats.
+    pub fn read_from_clipboard_with_formats(
+        &self,
+        formats: &[crate::ClipboardFormat],
+    ) -> Option<ClipboardItem> {
+        self.test_platform.read_from_clipboard(formats)
     }
 
     /// Simulates choosing a File in the platform's "Open" dialog.
@@ -334,6 +384,15 @@ impl TestAppContext {
         select_path: impl FnOnce(&std::path::Path) -> Option<std::path::PathBuf>,
     ) {
         self.test_platform.simulate_new_path_selection(select_path);
+    }
+
+    /// Responds to the oldest pending path selection dialog. Return `None` to cancel.
+    #[track_caller]
+    pub fn simulate_path_prompt_response(
+        &self,
+        select_paths: impl FnOnce(&crate::PathPromptOptions) -> Option<Vec<PathBuf>>,
+    ) {
+        self.test_platform.simulate_path_prompt_response(select_paths);
     }
 
     /// Simulates clicking a button in an platform-level alert dialog.
@@ -811,6 +870,7 @@ impl VisualTestContext {
         self.simulate_event(ModifiersChangedEvent {
             modifiers,
             capslock: Capslock { on: false },
+            sides: None,
         })
     }
 
@@ -819,6 +879,7 @@ impl VisualTestContext {
         self.simulate_event(ModifiersChangedEvent {
             modifiers: Modifiers::none(),
             capslock: Capslock { on },
+            sides: None,
         })
     }
 
@@ -829,7 +890,7 @@ impl VisualTestContext {
 
     /// debug_bounds returns the bounds of the element with the given selector.
     pub fn debug_bounds(&mut self, selector: &'static str) -> Option<Bounds<Pixels>> {
-        self.update(|window, _| window.rendered_frame.debug_bounds.get(selector).copied())
+        self.update(|window, _| window.rendered_frame.debug_bounds_of(selector))
     }
 
     /// Draw an element to the window. Useful for simulating events or actions
@@ -1083,5 +1144,61 @@ impl AnyWindowHandle {
     ) -> Entity<V> {
         self.update(cx, |_, window, cx| cx.new(|cx| build_view(window, cx)))
             .unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{PathPromptOptions, TestAppContext};
+    use std::path::PathBuf;
+
+    #[gpui::test]
+    async fn simulated_path_prompts_deliver_selection_and_cancellation(cx: &mut TestAppContext) {
+        assert!(!cx.did_prompt_for_paths());
+        let (selection, cancellation) = cx.update(|cx| {
+            (
+                cx.prompt_for_paths(PathPromptOptions {
+                    files: false,
+                    directories: true,
+                    multiple: true,
+                    prompt: Some("Select directories".into()),
+                }),
+                cx.prompt_for_paths(PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: None,
+                }),
+            )
+        });
+        assert!(cx.did_prompt_for_paths());
+
+        let paths = vec![PathBuf::from("first"), PathBuf::from("second")];
+        cx.simulate_path_prompt_response(|options| {
+            assert!(options.directories && options.multiple && !options.files);
+            assert_eq!(options.prompt.as_deref(), Some("Select directories"));
+            Some(paths.clone())
+        });
+        assert_eq!(
+            selection
+                .await
+                .expect("selection response")
+                .expect("selection success"),
+            Some(paths)
+        );
+        assert!(cx.did_prompt_for_paths());
+
+        cx.simulate_path_prompt_response(|options| {
+            assert!(options.files && !options.directories && !options.multiple);
+            None
+        });
+        assert_eq!(
+            cancellation
+                .await
+                .expect("cancellation response")
+                .expect("cancellation success"),
+            None
+        );
+        assert!(!cx.did_prompt_for_paths());
     }
 }

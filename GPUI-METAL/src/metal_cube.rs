@@ -28,7 +28,7 @@ pub struct MetalCube {
 impl Renderer for MetalCube {
     fn new(surface: &Surface) -> Self {
         let Some(NativeDevice::Metal { device, queue }) = surface.native_device() else {
-            panic!("GPUI ne tourne pas sur Metal");
+            panic!("GPUI drew with something else: build this variant alone (cargo run -p gpui-metal)");
         };
         let device: Obj<dyn MTLDevice> = unsafe { Retained::retain(device.cast()) }.expect("MTLDevice");
         let queue: Obj<dyn MTLCommandQueue> = unsafe { Retained::retain(queue.cast()) }.expect("MTLCommandQueue");

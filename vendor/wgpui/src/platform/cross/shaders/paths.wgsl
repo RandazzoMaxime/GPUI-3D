@@ -8,10 +8,6 @@
 //   discard if s*s > t
 // Fill triangles (from lyon tessellation) always have st = (0, 1), so
 //   0*0 = 0 < 1  →  always kept.
-//
-// Antialiased-stroke triangles (e.g. a profile chart) use t <= -1: s is the
-// signed distance to the stroke axis in logical px and -1 - t its half width;
-// alpha is scaled by the pixel's 1-D box coverage of [-hw, hw].
 
 struct Globals {
     viewport_size: vec2<f32>,
@@ -80,27 +76,19 @@ fn vs_path(@builtin(vertex_index) vid: u32) -> PathVarying {
 
 @fragment
 fn fs_path(v: PathVarying) -> @location(0) vec4<f32> {
-    let s = v.st.x;
-    let t = v.st.y;
-    let s_per_px = max(length(vec2<f32>(dpdx(s), dpdy(s))), 1e-6);
-
+    // Content-mask clipping
     if any(v.clip_distances < vec4<f32>(0.0)) {
         discard;
     }
 
-    var coverage = 1.0;
-    if t <= -1.0 {
-        let half_width = (-1.0 - t) / s_per_px;
-        let d = s / s_per_px;
-        coverage = clamp(min(d + 0.5, half_width) - max(d - 0.5, -half_width), 0.0, 1.0);
-        if coverage <= 0.0 {
-            discard;
-        }
-    } else if s * s > t {
+    // Quadratic Bézier SDF (curve-edge triangles only; fill triangles pass always)
+    let s = v.st.x;
+    let t = v.st.y;
+    if s * s > t {
         discard;
     }
 
-    let a           = v.color.a * coverage;
+    let a           = v.color.a;
     let multiplier  = select(1.0, a, globals.premultiplied_alpha != 0u);
     return vec4<f32>(v.color.rgb * multiplier, a);
 }

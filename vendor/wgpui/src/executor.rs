@@ -5,7 +5,7 @@ use parking_lot::{Condvar, Mutex};
 #[cfg(not(target_family = "wasm"))]
 use smol::prelude::*;
 use std::{
-    fmt::Debug,
+    fmt::{Debug, Display},
     marker::PhantomData,
     mem::{self, ManuallyDrop},
     num::NonZeroUsize,
@@ -17,7 +17,6 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
     task::{Context, Poll},
-    thread::{self, ThreadId},
     time::Duration,
 };
 use crate::time_ext::Instant;
@@ -133,7 +132,7 @@ impl<T> Task<T> {
 impl<E, T> Task<Result<T, E>>
 where
     T: 'static,
-    E: 'static + Debug,
+    E: 'static + Display,
 {
     /// Run the task to completion in the background and log any
     /// errors that occur.
@@ -344,8 +343,7 @@ impl BackgroundExecutor {
         // Wrapping the future itself (rather than the `Runnable::run()` call site)
         // instruments background task CPU time uniformly across every dispatch
         // path: the realtime dedicated-thread loop below, the default-priority
-        // path (whose `runnable.run()` call happens inside the external
-        // `priority-threadpool` crate, which we cannot instrument directly), and
+        // path (whose `runnable.run()` call happens on the worker pool), and
         // main-thread-dispatched runnables drained in `platform.rs`. Each
         // `Runnable::run()` performs exactly one `poll()`, so bracketing every
         // poll call is equivalent to timing every `run()` call.
@@ -416,9 +414,18 @@ impl BackgroundExecutor {
         future: Fut,
         timeout: Option<Duration>,
     ) -> Result<Fut::Output, impl Future<Output = Fut::Output> + use<Fut>> {
+        self.block_parked(Box::pin(future), timeout)
+    }
+
+    /// Blocks by parking the thread until the future wakes it or the timeout passes.
+    #[cfg(not(target_family = "wasm"))]
+    fn block_parked<Fut: Future>(
+        &self,
+        mut future: std::pin::Pin<Box<Fut>>,
+        timeout: Option<Duration>,
+    ) -> Result<Fut::Output, std::pin::Pin<Box<Fut>>> {
         use crate::time_ext::Instant;
 
-        let mut future = Box::pin(future);
         if timeout == Some(Duration::ZERO) {
             return Err(future);
         }
@@ -469,7 +476,7 @@ impl BackgroundExecutor {
             return Err(future);
         }
         let Some(dispatcher) = self.dispatcher.as_test() else {
-            return Err(future);
+            return self.block_parked(future, timeout);
         };
 
         let mut max_ticks = if timeout.is_some() {
@@ -684,13 +691,15 @@ impl BackgroundExecutor {
     /// How many CPUs are available to the dispatcher.
     pub fn num_cpus(&self) -> usize {
         #[cfg(any(test, feature = "test-support"))]
-        return 4;
+        if self.dispatcher.as_test().is_some() {
+            return 4;
+        }
 
-        #[cfg(all(not(any(test, feature = "test-support")), not(target_family = "wasm")))]
-        return num_cpus::get();
-
+        #[cfg(not(target_family = "wasm"))]
+        let count = num_cpus::get();
         #[cfg(target_family = "wasm")]
-        return 1;
+        let count = 1;
+        count
     }
 
     /// Whether we're on the main thread.
@@ -774,17 +783,19 @@ where
     S: async_task::Schedule<M> + Send + Sync + 'static,
     M: 'static,
 {
+    // The OS thread id rather than `std::thread::ThreadId`: `ThreadId`s come
+    // from a counter inside each statically-linked copy of `std`, so the host
+    // and a plugin DLL assign different ids to the same thread, and a task
+    // spawned in one and polled or dropped from the other would trip these
+    // assertions. It also needs no thread-local, so it still works while the
+    // thread's TLS is being torn down.
     #[inline]
-    fn thread_id() -> ThreadId {
-        std::thread_local! {
-            static ID: ThreadId = thread::current().id();
-        }
-        ID.try_with(|id| *id)
-            .unwrap_or_else(|_| thread::current().id())
+    fn thread_id() -> u64 {
+        crate::shared_runtime::current_thread_key()
     }
 
     struct Checked<F> {
-        id: ThreadId,
+        id: u64,
         inner: ManuallyDrop<F>,
         location: &'static Location<'static>,
     }

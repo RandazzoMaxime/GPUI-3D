@@ -14,7 +14,7 @@ use std::{
     num::NonZeroU64,
     sync::{
         Arc, Weak,
-        atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst},
+        atomic::{AtomicUsize, Ordering::SeqCst},
     },
     thread::panicking,
 };
@@ -57,9 +57,6 @@ pub(crate) struct EntityMap {
     entities: SecondaryMap<EntityId, Box<dyn Any>>,
     pub accessed_entities: RefCell<FxHashSet<EntityId>>,
     ref_counts: Arc<RwLock<EntityRefCounts>>,
-    /// Nombre de prêts mutables par entité : un lecteur peut savoir si une entité a pu changer
-    /// depuis sa dernière lecture sans la comparer (0,3 ms par tick évités, mesuré sur une app réelle).
-    mutations: SecondaryMap<EntityId, u64>,
 }
 
 #[doc(hidden)]
@@ -75,7 +72,6 @@ impl EntityMap {
         Self {
             entities: SecondaryMap::new(),
             accessed_entities: RefCell::new(FxHashSet::default()),
-            mutations: SecondaryMap::new(),
             ref_counts: Arc::new(RwLock::new(EntityRefCounts {
                 counts: SlotMap::with_key(),
                 dropped_entity_ids: Vec::new(),
@@ -139,7 +135,6 @@ impl EntityMap {
         self.assert_valid_context(pointer);
         let mut accessed_entities = self.accessed_entities.get_mut();
         accessed_entities.insert(pointer.entity_id);
-        *self.mutations.entry(pointer.entity_id).unwrap().or_insert(0) += 1;
 
         let entity = Some(
             self.entities
@@ -153,11 +148,6 @@ impl EntityMap {
         }
     }
 
-    /// Prêts mutables cumulés sur cette entité (voir `mutations`).
-    pub fn mutation_count(&self, entity_id: EntityId) -> u64 {
-        self.mutations.get(entity_id).copied().unwrap_or(0)
-    }
-
     /// Returns an entity after moving it to the stack.
     pub fn end_lease<T>(&mut self, mut lease: Lease<T>) {
         self.entities.insert(lease.id, lease.entity.take().unwrap());
@@ -168,7 +158,6 @@ impl EntityMap {
     pub unsafe fn lease_unchecked<T: 'static>(&mut self, entity_id: EntityId) -> LeaseUnchecked<T> {
         let mut accessed_entities = self.accessed_entities.get_mut();
         accessed_entities.insert(entity_id);
-        *self.mutations.entry(entity_id).unwrap().or_insert(0) += 1;
 
         let entity = Some(
             self.entities
@@ -337,13 +326,7 @@ impl AnyEntity {
             entity_id: id,
             entity_type,
             #[cfg(any(test, feature = "leak-detection"))]
-            handle_id: entity_map
-                .clone()
-                .upgrade()
-                .unwrap()
-                .write()
-                .leak_detector
-                .handle_created(id, Some(type_name)),
+            handle_id: track_handle(&entity_map, id, Some(type_name)),
             entity_map,
         }
     }
@@ -400,13 +383,7 @@ impl Clone for AnyEntity {
             entity_type: self.entity_type,
             entity_map: self.entity_map.clone(),
             #[cfg(any(test, feature = "leak-detection"))]
-            handle_id: self
-                .entity_map
-                .upgrade()
-                .unwrap()
-                .write()
-                .leak_detector
-                .handle_created(self.entity_id, None),
+            handle_id: track_handle(&self.entity_map, self.entity_id, None),
         }
     }
 }
@@ -429,7 +406,9 @@ impl Drop for AnyEntity {
         }
 
         #[cfg(any(test, feature = "leak-detection"))]
-        if let Some(entity_map) = self.entity_map.upgrade() {
+        if self.handle_id != HandleId::UNTRACKED
+            && let Some(entity_map) = self.entity_map.upgrade()
+        {
             entity_map
                 .write()
                 .leak_detector
@@ -681,13 +660,7 @@ impl AnyWeakEntity {
             entity_type: self.entity_type,
             entity_map: self.entity_ref_counts.clone(),
             #[cfg(any(test, feature = "leak-detection"))]
-            handle_id: self
-                .entity_ref_counts
-                .upgrade()
-                .unwrap()
-                .write()
-                .leak_detector
-                .handle_created(self.entity_id, None),
+            handle_id: track_handle(&self.entity_ref_counts, self.entity_id, None),
         })
     }
 
@@ -744,8 +717,7 @@ impl AnyWeakEntity {
         /// To hold the invariant that all ids are unique, and considering that slotmap
         /// increases their IDs from `0`, we can decrease ours from `u64::MAX` so these
         /// two will never conflict (u64 is way too large).
-        static UNIQUE_NON_CONFLICTING_ID_GENERATOR: AtomicU64 = AtomicU64::new(u64::MAX);
-        let entity_id = UNIQUE_NON_CONFLICTING_ID_GENERATOR.fetch_sub(1, SeqCst);
+        let entity_id = crate::shared_runtime::next_invalid_entity_id();
 
         Self {
             // Safety:
@@ -965,6 +937,33 @@ pub(crate) struct HandleId {
     id: u64,
 }
 
+#[cfg(any(test, feature = "leak-detection"))]
+impl HandleId {
+    /// A handle the leak detector did not record.
+    const UNTRACKED: Self = Self { id: u64::MAX };
+}
+
+/// Records a new handle with the leak detector, in tests and when `LEAK_BACKTRACE` is set. Otherwise
+/// the entity map is not even locked: the feature may be compiled into an application (see
+/// `test_mode`).
+#[cfg(any(test, feature = "leak-detection"))]
+#[track_caller]
+fn track_handle(
+    entity_map: &Weak<RwLock<EntityRefCounts>>,
+    entity_id: EntityId,
+    type_name: Option<&'static str>,
+) -> HandleId {
+    if !crate::test_mode::active() && !*LEAK_BACKTRACE {
+        return HandleId::UNTRACKED;
+    }
+    entity_map
+        .upgrade()
+        .unwrap()
+        .write()
+        .leak_detector
+        .handle_created(entity_id, type_name)
+}
+
 /// Tracks entity handle allocations to detect leaks.
 ///
 /// The leak detector is enabled in tests and when the `leak-detection` feature is active.
@@ -1049,7 +1048,7 @@ impl LeakDetector {
         entity_id: EntityId,
         type_name: Option<&'static str>,
     ) -> HandleId {
-        let id = util::post_inc(&mut self.next_handle_id);
+        let id = crate::util::post_inc(&mut self.next_handle_id);
         let handle_id = HandleId { id };
         let handles = self
             .entity_handles

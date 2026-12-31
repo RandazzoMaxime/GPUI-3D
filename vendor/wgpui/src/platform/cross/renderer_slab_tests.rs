@@ -8,19 +8,33 @@
 //! moves a layer without any instance re-upload.
 
 use super::*;
-use crate::platform::cross::shaders::slab_shader_source;
-use wgpu::util::DeviceExt as _;
-
-type G = crate::platform::cross::hal::wgpu::WgpuGpu;
 use crate::Bounds as SceneBounds;
-use crate::{AtlasTile, Quad};
 use crate::Size as SceneSize;
 use crate::{
-    ContentMask, Corners, DevicePixels, Edges, Hsla, Point, ScaledPixels, px, point,
+    AtlasTile, ContentMask, Corners, DevicePixels, Edges, Hsla, Point, Quad, ScaledPixels, px,
+    point,
 };
 use crate::platform::cross::render_context::{WgpuContext, WgpuOptions};
 use crate::scene::{PolychromeSprite, SceneBatch, SlabRun};
 use crate::scene::{Path as ScenePath, Shadow as SceneShadow, Underline as SceneUnderline};
+
+#[test]
+fn repeated_layer_references_upload_each_packed_stretch_once() -> anyhow::Result<()> {
+    let (_, mut scene) = build_multi_span_frames((0., 0.))?;
+    let key = scene.layer_slab_spans[0].key;
+    let totals = scene.layer_slab_spans[0].totals;
+    let original = scene.layer_slab_spans.clone();
+    for _ in 0..16 {
+        scene.layer_slab_spans.extend(original.iter().cloned());
+    }
+    let mut scratch = Vec::new();
+    for kind in SlabKind::ALL {
+        collect_layer_upload_bytes(&scene, key, kind, &mut scratch);
+        assert_eq!(scratch.len() as u64,
+            totals[kind.index()] as u64 * slab_gpu::instance_stride(kind));
+    }
+    Ok(())
+}
 
 // ---------------------------------------------------------------------
 // Naga validation.
@@ -33,14 +47,21 @@ const SLAB_SHADERS: &[(&str, u32, &str)] = &[
     ("shadows", 2, include_str!("shaders/shadows.wgsl")),
     ("paths", 2, include_str!("shaders/paths.wgsl")),
     ("underlines", 2, include_str!("shaders/underlines.wgsl")),
-    ("mono_sprites", 4, include_str!("shaders/mono_sprites.wgsl")),
+    (
+        "mono_sprites",
+        1,
+        concat!(
+            include_str!("shaders/mono_sprites.wgsl"),
+            include_str!("shaders/text_correction.wgsl")
+        ),
+    ),
     ("poly_sprites", 3, include_str!("shaders/poly_sprites.wgsl")),
 ];
 
 #[test]
 fn every_slab_shader_parses_and_validates_with_naga() {
     for (name, group, body) in SLAB_SHADERS {
-        let source = slab_shader_source(name, *group, body);
+        let source = slab_shader_source(name, *group, body).into_owned();
         let module = wgpu::naga::front::wgsl::parse_str(&source)
             .unwrap_or_else(|error| panic!("{name} failed to parse: {error:?}"));
         let mut validator = wgpu::naga::valid::Validator::new(
@@ -56,7 +77,7 @@ fn every_slab_shader_parses_and_validates_with_naga() {
 #[test]
 fn vertex_stages_add_the_layer_translate_exactly_once() {
     for (name, group, body) in SLAB_SHADERS {
-        let source = slab_shader_source(name, *group, body);
+        let source = slab_shader_source(name, *group, body).into_owned();
         let vs_end = source.find("@fragment").expect("shader has a fragment stage");
         let vs_part = &source[..vs_end];
         let needle = match *name {
@@ -92,13 +113,21 @@ fn fragment_stages_undo_the_translate_exactly_once_where_world_space_is_reread()
             .iter()
             .find(|(label, _, _)| label == name)
             .expect("known shader");
-        let source = slab_shader_source(name, *group, body);
+        let source = slab_shader_source(name, *group, body).into_owned();
         let fs_part = &source[source.find("@fragment").expect("fragment stage exists")..];
         assert_eq!(
             fs_part.matches("layer_world_position(").count(),
             *expected_calls,
             "{name}: fragment-stage translate-undo count"
         );
+    }
+}
+
+#[test]
+fn ui_shaders_keep_to_the_four_bind_groups_every_phone_offers() {
+    for (name, group, body) in SLAB_SHADERS {
+        let source = slab_shader_source(name, *group, body);
+        assert!(!source.contains("@group(4)"), "{name}: a fifth bind group");
     }
 }
 
@@ -173,21 +202,20 @@ fn headless_harness() -> Option<PixelHarness> {
                     | wgpu::BufferUsages::UNIFORM,
                 mapped_at_creation: false,
             });
-    let pipelines = Pipelines::<G>::new(
-        context.gpu.as_ref(),
-        surface_configuration.format,
-        surface_configuration.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied,
+    let pipelines = WgpuPipelines::new(
+        context.as_ref(),
+        &surface_configuration,
         &globals_buffer,
         &color_adjustments_buffer,
     );
-    let atlas = Arc::new(crate::platform::cross::atlas::WgpuAtlas::new(context.gpu.clone()));
+    let atlas = Arc::new(crate::platform::cross::atlas::WgpuAtlas::new(context.clone()));
     let atlas_sampler = context.device.create_sampler(&wgpu::SamplerDescriptor {
         mag_filter: wgpu::FilterMode::Linear,
         min_filter: wgpu::FilterMode::Linear,
         ..Default::default()
     });
     let buffers = slab_gpu::SlabGpuBuffers::new(
-        context.gpu.as_ref(),
+        &context.device,
         context.device.limits().min_uniform_buffer_offset_alignment,
     );
     Some(PixelHarness {
@@ -203,10 +231,10 @@ fn headless_harness() -> Option<PixelHarness> {
 
 struct PixelHarness {
     context: Arc<WgpuContext>,
-    pipelines: Pipelines<G>,
+    pipelines: WgpuPipelines,
     globals_buffer: wgpu::Buffer,
     atlas: Arc<crate::platform::cross::atlas::WgpuAtlas>,
-    buffers: slab_gpu::SlabGpuBuffers<G>,
+    buffers: slab_gpu::SlabGpuBuffers,
     registry: SlabRegistry,
     atlas_sampler: wgpu::Sampler,
 }
@@ -234,13 +262,16 @@ impl PixelHarness {
                             .expect("non-zero transform size"),
                     ),
                 }),
+            }, wgpu::BindGroupEntry {
+                binding: 1,
+                resource: self.pipelines.color_adjustments_buffer.as_entire_binding(),
             }],
         })
     }
 
     /// Sync + upload spans exactly like `resolve_slab_spans`, then build the
     /// bind groups needed to draw them.
-    fn prepare_spans(&mut self, scene: &Scene) -> SlabDrawGroups<G> {
+    fn prepare_spans(&mut self, scene: &Scene) -> SlabDrawGroups {
         let mut synced_layers: FxHashSet<LayerKey> = FxHashSet::default();
         for span in &scene.layer_slab_spans {
             if !synced_layers.insert(span.key) {
@@ -287,7 +318,7 @@ impl PixelHarness {
         }
         let transform_bind_group = self.layer_transform_bind_group();
         build_slab_draw_groups(
-            self.context.gpu.as_ref(),
+            &self.context.device,
             &self.pipelines,
             &self.buffers,
             &self.atlas,
@@ -300,6 +331,10 @@ impl PixelHarness {
     /// Upload a scene's flat arrays into the shared fixed buffers, mirroring
     /// draw()'s legacy uploads.
     fn upload_legacy_arrays(&self, scene: &Scene) {
+        // Written behind the renderer's back: forget what it believes is there.
+        self.context
+            .uploaded_scene
+            .store(0, std::sync::atomic::Ordering::Relaxed);
         let uploads: [(&parking_lot::Mutex<wgpu::Buffer>, &[u8]); 5] = [
             (&self.context.quads_buffer, bytemuck::cast_slice(&scene.quads)),
             (&self.context.shadows_buffer, bytemuck::cast_slice(&scene.shadows)),
@@ -316,13 +351,11 @@ impl PixelHarness {
                 bytemuck::cast_slice(&scene.polychrome_sprites),
             ),
         ];
-        let usage =
-            BufferUsage::VERTEX | BufferUsage::COPY_DST | BufferUsage::STORAGE;
         for (buffer, data) in uploads {
             if data.is_empty() {
                 continue;
             }
-            ensure_buffer_size(self.context.gpu.as_ref(), buffer, data.len() as u64, "harness", usage);
+            ensure_buffer_size(&self.context.device, buffer, data.len() as u64, "harness");
             self.context.queue.write_buffer(&buffer.lock(), 0, data);
         }
         let mut flat_path_vertices: Vec<GpuPathVertex> = Vec::new();
@@ -344,11 +377,10 @@ impl PixelHarness {
         if !flat_path_vertices.is_empty() {
             let data = bytemuck::cast_slice(&flat_path_vertices);
             ensure_buffer_size(
-                self.context.gpu.as_ref(),
+                &self.context.device,
                 &self.context.paths_vertices_buffer,
                 data.len() as u64,
                 "harness paths",
-                BufferUsage::STORAGE | BufferUsage::COPY_DST,
             );
             self.context
                 .queue
@@ -398,7 +430,7 @@ impl PixelHarness {
 
     /// Record one frame — legacy batches plus spliced spans — into an
     /// offscreen target and read its pixels back.
-    fn render_and_read_back(&self, scene: &Scene, groups: Option<&SlabDrawGroups<G>>) -> Vec<u8> {
+    fn render_and_read_back(&self, scene: &Scene, groups: Option<&SlabDrawGroups>) -> Vec<u8> {
         let target = self.context.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("pixel test target"),
             size: wgpu::Extent3d {
@@ -412,6 +444,7 @@ impl PixelHarness {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -502,10 +535,9 @@ impl PixelHarness {
                         let tex_bg = self.texture_group(&tex.raw_view);
                         pass.set_pipeline(&self.pipelines.mono_sprites_pipeline);
                         pass.set_bind_group(0, &self.pipelines.globals_bind_group, &[]);
-                        pass.set_bind_group(1, &self.pipelines.color_adjustments_bind_group, &[]);
+                        pass.set_bind_group(1, &transform_bg, &[0]);
                         pass.set_bind_group(2, &tex_bg, &[]);
                         pass.set_bind_group(3, &mono_bg, &[]);
-                        pass.set_bind_group(4, &transform_bg, &[0]);
                         pass.draw(0..4, mono_first..mono_first + count);
                         mono_first += count;
                     }
@@ -1131,7 +1163,7 @@ impl PixelHarness {
     fn render_and_read_back_mode(
         &self,
         scene: &Scene,
-        groups: Option<&SlabDrawGroups<G>>,
+        groups: Option<&SlabDrawGroups>,
         production: bool,
     ) -> (Vec<u8>, usize) {
         let stride = self.buffers.transform_slot_stride;
@@ -1152,6 +1184,7 @@ impl PixelHarness {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -1217,26 +1250,26 @@ impl PixelHarness {
                         match batch {
                             PrimitiveBatch::Quads(quads) => {
                                 let count = quads.len() as u32;
-                                state.set_pipeline::<G>(
+                                state.set_pipeline(
                                     &mut pass,
                                     super::DrawPipelineId::Quads,
                                     &self.pipelines.quads_pipeline,
                                 );
-                                state.set_bind_group::<G>(
+                                state.set_bind_group(
                                     &mut pass,
                                     0,
                                     super::BoundGroupId::Globals,
                                     &self.pipelines.globals_bind_group,
                                     &[],
                                 );
-                                state.set_bind_group::<G>(
+                                state.set_bind_group(
                                     &mut pass,
                                     1,
                                     super::BoundGroupId::LegacyBuffer(super::LegacyBuffer::Quads),
                                     &quads_bg,
                                     &[],
                                 );
-                                state.set_bind_group::<G>(
+                                state.set_bind_group(
                                     &mut pass,
                                     2,
                                     super::BoundGroupId::LayerTransform(0),
@@ -1250,19 +1283,19 @@ impl PixelHarness {
                                 let vertex_count: u32 =
                                     paths.iter().map(|p| p.vertices.len() as u32).sum();
                                 if vertex_count > 0 {
-                                    state.set_pipeline::<G>(
+                                    state.set_pipeline(
                                         &mut pass,
                                         super::DrawPipelineId::Paths,
                                         &self.pipelines.paths_pipeline,
                                     );
-                                    state.set_bind_group::<G>(
+                                    state.set_bind_group(
                                         &mut pass,
                                         0,
                                         super::BoundGroupId::Globals,
                                         &self.pipelines.globals_bind_group,
                                         &[],
                                     );
-                                    state.set_bind_group::<G>(
+                                    state.set_bind_group(
                                         &mut pass,
                                         1,
                                         super::BoundGroupId::LegacyBuffer(
@@ -1271,7 +1304,7 @@ impl PixelHarness {
                                         &paths_bg,
                                         &[],
                                     );
-                                    state.set_bind_group::<G>(
+                                    state.set_bind_group(
                                         &mut pass,
                                         2,
                                         super::BoundGroupId::LayerTransform(0),
@@ -1540,10 +1573,10 @@ fn cached_slab_groups_survive_clean_only_frames_and_invalidate_per_buffer() -> a
     };
     let tile = insert_tile(&harness, 11)?;
     let (_, spliced) = build_frames((24., 16.), tile)?;
-    let device = harness.context.gpu.as_ref();
+    let device = &harness.context.device;
 
-    let mut cache = SlabGroupCache::<G>::default();
-    let frame_groups = |cache: &mut SlabGroupCache<G>, scene: &Scene| {
+    let mut cache = SlabGroupCache::default();
+    let frame_groups = |cache: &mut SlabGroupCache, scene: &Scene| {
         cache.frame_groups(
             device,
             &harness.pipelines,
@@ -1809,6 +1842,7 @@ fn render_stripes_via_buffer(
             | wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let bake_view = bake_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -1908,6 +1942,7 @@ fn render_stripes_via_buffer(
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let composite_view = composite_target.create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -1921,7 +1956,9 @@ fn render_stripes_via_buffer(
             origin: [viewport_bounds.origin.x.0, viewport_bounds.origin.y.0],
             size: [viewport_bounds.size.width.0, viewport_bounds.size.height.0],
         },
-        corner_radii: [0.0; 4],
+        color_conversion: 0,
+        _pad: [0; 3],
+        _tail_pad: [0; 4],
     };
     let params_buffer = harness.context.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("overscroll buffer test surface params"),
@@ -2079,3 +2116,250 @@ fn overscroll_buffer_bake_and_composite_match_a_direct_render_at_the_same_scroll
     Ok(())
 }
 
+
+// ---------------------------------------------------------------------
+// A parent layer with a translucent background and a nested child whose
+// content changes on its own: the child must stay ABOVE the parent's
+// background in every frame, however many times only the child re-records.
+// ---------------------------------------------------------------------
+
+struct LayerSpec {
+    key: LayerKey,
+    bounds: SceneBounds<ScaledPixels>,
+    items: Vec<crate::layer::LayerItem>,
+}
+
+fn record_layer_items(key: LayerKey, bounds: SceneBounds<ScaledPixels>, paint: impl FnOnce(&mut Scene)) -> LayerSpec {
+    let mut recording = Scene::default();
+    recording.begin_layer(key, bounds, true);
+    paint(&mut recording);
+    let items = recording.end_layer().unwrap();
+    LayerSpec { key, bounds, items }
+}
+
+fn emit_span(scene: &mut Scene, spec: &LayerSpec, token: u64) -> anyhow::Result<()> {
+    let origin = (spec.bounds.origin.x.0, spec.bounds.origin.y.0);
+    let mut packed = match crate::scene_pack::pack_layer_items(&spec.items) {
+        crate::scene_pack::PackOutcome::Packed(packed) => packed,
+        crate::scene_pack::PackOutcome::FellBack(reason) => {
+            anyhow::bail!("fell back: {reason:?}")
+        }
+    };
+    crate::platform::cross::slab_gpu::make_packed_relative(&mut packed, origin_arr(origin));
+    let runs: Vec<SlabRun> = packed
+        .runs
+        .iter()
+        .map(|run| SlabRun {
+            kind: run.kind,
+            start: run.start,
+            count: run.count,
+            texture_id: run.texture_id,
+        })
+        .collect();
+    let totals = [
+        packed.quads.len() as u32,
+        packed.shadows.len() as u32,
+        packed.total_path_vertices(),
+        packed.underlines.len() as u32,
+        packed.mono_sprites.len() as u32,
+        packed.poly_sprites.len() as u32,
+    ];
+    scene.push_layer_slab_span(
+        spec.bounds,
+        spec.key,
+        token,
+        origin_arr(origin),
+        totals,
+        runs,
+        Arc::from(packed),
+        None,
+    );
+    Ok(())
+}
+
+fn legacy_layer(scene: &mut Scene, spec: &LayerSpec) {
+    for item in &spec.items {
+        if let crate::layer::LayerItem::Primitive(p) = item {
+            scene.push_retained(p);
+        }
+    }
+}
+
+#[test]
+fn a_child_layer_that_re_records_alone_stays_above_its_parents_background() -> anyhow::Result<()> {
+    let Some(mut harness) = headless_harness() else {
+        eprintln!("skipping: no wgpu adapter");
+        return Ok(());
+    };
+    const PARENT: LayerKey = LayerKey(301);
+    const CHILD: LayerKey = LayerKey(302);
+    let parent_bounds = rect(20., 20., 160., 100.);
+    let child_bounds = rect(30., 40., 100., 40.);
+
+    let parent = record_layer_items(PARENT, parent_bounds, |s| {
+        s.insert_primitive(quad_solid(
+            parent_bounds,
+            Hsla { h: 0., s: 0., l: 0.05, a: 0.85 },
+        ));
+    });
+    let child_with = |quads: usize| {
+        record_layer_items(CHILD, child_bounds, |s| {
+            for i in 0..quads {
+                s.insert_primitive(quad_solid(
+                    rect(32. + i as f32 * 12., 44., 10., 30.),
+                    Hsla { h: 0.15, s: 1., l: 0.6, a: 1. },
+                ));
+            }
+        })
+    };
+
+    let mut failures = Vec::new();
+    // Frame 1 establishes both layers; then only the child changes, with a
+    // different instance count each time, as a text section's glyphs do.
+    for (frame, (child_quads, child_token)) in
+        [(3usize, 1u64), (5, 2), (4, 3), (8, 4), (2, 5)].into_iter().enumerate()
+    {
+        let child = child_with(child_quads);
+
+        // Spliced: parent stretch, then the nested child's, as the real
+        // composite emits them. The parent's token never changes.
+        let mut spliced = Scene::default();
+        spliced.insert_primitive(background_quad());
+        spliced.begin_layer(PARENT, parent_bounds, false);
+        emit_span(&mut spliced, &parent, 1)?;
+        spliced.begin_layer(CHILD, child_bounds, false);
+        emit_span(&mut spliced, &child, child_token)?;
+        spliced.end_layer();
+        spliced.end_layer();
+        spliced.finish();
+
+        // Reference: the same frame composited through the legacy path.
+        let mut legacy = Scene::default();
+        legacy.insert_primitive(background_quad());
+        legacy.begin_layer(PARENT, parent_bounds, false);
+        legacy_layer(&mut legacy, &parent);
+        legacy.begin_layer(CHILD, child_bounds, false);
+        legacy_layer(&mut legacy, &child);
+        legacy.end_layer();
+        legacy.end_layer();
+        legacy.finish();
+
+        harness.upload_legacy_arrays(&legacy);
+        let expected = harness.render_and_read_back(&legacy, None);
+
+        let groups = harness.prepare_spans(&spliced);
+        harness.upload_legacy_arrays(&spliced);
+        let actual = harness.render_and_read_back(&spliced, Some(&groups));
+
+        let differing = expected.iter().zip(&actual).filter(|(a, b)| a != b).count();
+        if differing != 0 {
+            failures.push(format!("frame {frame}: {differing} differing bytes"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+    Ok(())
+}
+
+fn insert_glyph_tile(harness: &PixelHarness, glyph: u32) -> anyhow::Result<AtlasTile> {
+    use crate::PlatformAtlas as _;
+    let key = crate::AtlasKey::Glyph(crate::RenderGlyphParams {
+        font_id: crate::FontId(0),
+        glyph_id: crate::GlyphId(glyph),
+        font_size: px(12.),
+        subpixel_variant: point(0, 0),
+        scale_factor: 1.0,
+        is_emoji: false,
+    });
+    let tile = harness
+        .atlas
+        .get_or_insert_with(&key, &mut || {
+            let side = 8usize;
+            Ok(Some((
+                SceneSize { width: DevicePixels(side as i32), height: DevicePixels(side as i32) },
+                std::borrow::Cow::Owned(vec![255u8; side * side]),
+            )))
+        })?
+        .ok_or_else(|| anyhow::anyhow!("atlas refused the glyph tile"))?;
+    Ok(tile)
+}
+
+fn glyph_sprite(bounds: SceneBounds<ScaledPixels>, tile: AtlasTile, color: Hsla) -> crate::scene::MonochromeSprite {
+    crate::scene::MonochromeSprite {
+        order: 0,
+        pad: 0,
+        bounds,
+        content_mask: mask(),
+        text_color: crate::TextColor::from(color),
+        tile,
+        transformation: crate::TransformationMatrix::unit(),
+    }
+}
+
+#[test]
+fn a_text_like_child_layer_re_recording_alone_stays_above_its_parents_background() -> anyhow::Result<()> {
+    let Some(mut harness) = headless_harness() else {
+        eprintln!("skipping: no wgpu adapter");
+        return Ok(());
+    };
+    const PARENT: LayerKey = LayerKey(311);
+    const CHILD: LayerKey = LayerKey(312);
+    let parent_bounds = rect(20., 20., 160., 100.);
+    let child_bounds = rect(30., 40., 120., 40.);
+    let tiles = [insert_glyph_tile(&harness, 1)?, insert_glyph_tile(&harness, 2)?, insert_glyph_tile(&harness, 3)?];
+
+    let parent = record_layer_items(PARENT, parent_bounds, |s| {
+        s.insert_primitive(quad_solid(parent_bounds, Hsla { h: 0., s: 0., l: 0.05, a: 0.85 }));
+    });
+    let child_with = |glyphs: usize| {
+        record_layer_items(CHILD, child_bounds, |s| {
+            // A card background, then glyphs from several tiles, then a dot:
+            // what a stat row records.
+            s.insert_primitive(quad_solid(child_bounds, Hsla { h: 0.6, s: 0.2, l: 0.3, a: 0.3 }));
+            for i in 0..glyphs {
+                s.insert_primitive(glyph_sprite(
+                    rect(34. + i as f32 * 9., 44., 8., 8.),
+                    tiles[i % 3],
+                    Hsla { h: 0., s: 0., l: 1., a: 1. },
+                ));
+            }
+            s.insert_primitive(quad_solid(rect(34., 60., 8., 8.), Hsla { h: 0.02, s: 0.8, l: 0.6, a: 1. }));
+        })
+    };
+
+    let mut failures = Vec::new();
+    for (frame, (glyphs, token)) in [(4usize, 1u64), (7, 2), (5, 3), (9, 4), (3, 5)].into_iter().enumerate() {
+        let child = child_with(glyphs);
+
+        let mut spliced = Scene::default();
+        spliced.insert_primitive(background_quad());
+        spliced.begin_layer(PARENT, parent_bounds, false);
+        emit_span(&mut spliced, &parent, 1)?;
+        spliced.begin_layer(CHILD, child_bounds, false);
+        emit_span(&mut spliced, &child, token)?;
+        spliced.end_layer();
+        spliced.end_layer();
+        spliced.finish();
+
+        let mut legacy = Scene::default();
+        legacy.insert_primitive(background_quad());
+        legacy.begin_layer(PARENT, parent_bounds, false);
+        legacy_layer(&mut legacy, &parent);
+        legacy.begin_layer(CHILD, child_bounds, false);
+        legacy_layer(&mut legacy, &child);
+        legacy.end_layer();
+        legacy.end_layer();
+        legacy.finish();
+
+        harness.upload_legacy_arrays(&legacy);
+        let expected = harness.render_and_read_back(&legacy, None);
+        let groups = harness.prepare_spans(&spliced);
+        harness.upload_legacy_arrays(&spliced);
+        let actual = harness.render_and_read_back(&spliced, Some(&groups));
+        let differing = expected.iter().zip(&actual).filter(|(a, b)| a != b).count();
+        if differing != 0 {
+            failures.push(format!("frame {frame}: {differing} differing bytes"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+    Ok(())
+}

@@ -230,30 +230,24 @@ impl Clone for OwnedMenuItem {
     }
 }
 
-// Compat (voir src/compat.rs) : module nommé plutôt qu'à plat —
-// un struct `Copy` exporté à la racine masque `std::marker::Copy` chez tout
-// consommateur de `use gpui::*`.
-/// Standard edit actions recognized by OS application menus.
-pub mod menu_actions {
-    use crate as gpui;
-    crate::actions!(
-        gpui,
-        [
-            /// The cut action (mapped to Cmd/Ctrl+X)
-            Cut,
-            /// The copy action (mapped to Cmd/Ctrl+C)
-            Copy,
-            /// The paste action (mapped to Cmd/Ctrl+V)
-            Paste,
-            /// The select all action (mapped to Cmd/Ctrl+A)
-            SelectAll,
-            /// The undo action (mapped to Cmd/Ctrl+Z)
-            Undo,
-            /// The redo action (mapped to Cmd/Ctrl+Shift+Z)
-            Redo,
-        ]
-    );
-}
+use crate as gpui;
+crate::actions!(
+    gpui,
+    [
+        /// The cut action (mapped to Cmd/Ctrl+X)
+        Cut,
+        /// The copy action (mapped to Cmd/Ctrl+C)
+        Copy,
+        /// The paste action (mapped to Cmd/Ctrl+V)
+        Paste,
+        /// The select all action (mapped to Cmd/Ctrl+A)
+        SelectAll,
+        /// The undo action (mapped to Cmd/Ctrl+Z)
+        Undo,
+        /// The redo action (mapped to Cmd/Ctrl+Shift+Z)
+        Redo,
+    ]
+);
 
 /// OS actions are actions that are recognized by the operating system
 /// This allows the operating system to provide specialized behavior for

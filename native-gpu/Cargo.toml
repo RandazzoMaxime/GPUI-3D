@@ -1,0 +1,60 @@
+[package]
+name = "gpui3d-native-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "A wgpu-shaped front over native Vulkan, Direct3D 12, OpenGL and Metal: what GPUI's renderer needs, without wgpu."
+
+[lib]
+name = "gpui3d_native_gpu"
+
+[features]
+# Une API par binaire. Si plusieurs sont compilées : Metal, puis D3D12, Vulkan, OpenGL.
+vulkan = ["dep:ash", "dep:ash-window", "naga/spv-out"]
+dx12 = ["dep:windows", "naga/hlsl-out"]
+opengl = ["dep:glow", "dep:windows", "naga/glsl-out"]
+metal = ["dep:objc2-foundation", "dep:objc2-metal", "dep:objc2-core-foundation", "naga/msl-out"]
+
+[dependencies]
+anyhow = "1"
+log = "0.4"
+parking_lot = "0.12"
+raw-window-handle = "0.6"
+# Types de description seuls (formats, usages, limites) : aucun code GPU.
+wgpu-types = { version = "31", default-features = false, features = ["std"] }
+naga = { version = "31", default-features = false, features = ["wgsl-in"] }
+ash = { version = "0.38", optional = true }
+ash-window = { version = "0.13", optional = true }
+
+[dev-dependencies]
+pollster = "1"
+
+[[bench]]
+name = "gpu"
+harness = false
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D_Fxc",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_OpenGL",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+glow = { version = "0.17", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Non optionnels : nommés par la forme de `Surface`, quel que soit le backend.
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", optional = true }
+objc2-metal = { version = "0.3", optional = true }
+objc2-core-foundation = { version = "0.3", optional = true }
+objc2-quartz-core = { version = "0.3", features = ["CALayer", "CAMetalLayer", "objc2-metal"] }
