@@ -2154,6 +2154,43 @@ pub enum Corner {
     BottomRight,
 }
 
+/// A nine-point anchor used by popovers, hover cards, and anchored overlays.
+///
+/// The corner variants map directly to [`Corner`]. The edge and center variants
+/// retain their semantic meaning for callers; anchored layout currently uses
+/// the nearest corner when calculating the origin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Anchor {
+    /// Top-left attachment point.
+    TopLeft,
+    /// Top-center attachment point.
+    TopCenter,
+    /// Top-right attachment point.
+    TopRight,
+    /// Center-left attachment point.
+    CenterLeft,
+    /// Center attachment point.
+    Center,
+    /// Center-right attachment point.
+    CenterRight,
+    /// Bottom-left attachment point.
+    BottomLeft,
+    /// Bottom-center attachment point.
+    BottomCenter,
+    /// Bottom-right attachment point.
+    BottomRight,
+}
+
+impl From<Anchor> for Corner {
+    fn from(anchor: Anchor) -> Self {
+        match anchor {
+            Anchor::TopLeft | Anchor::CenterLeft | Anchor::BottomLeft => Corner::TopLeft,
+            Anchor::TopRight | Anchor::CenterRight | Anchor::BottomRight => Corner::TopRight,
+            Anchor::TopCenter | Anchor::Center | Anchor::BottomCenter => Corner::TopLeft,
+        }
+    }
+}
+
 impl Corner {
     /// Returns the directly opposite corner.
     ///
@@ -3619,7 +3656,7 @@ pub const fn relative(fraction: f32) -> DefiniteLength {
 
 /// Returns the Golden Ratio, i.e. `~(1.0 + sqrt(5.0)) / 2.0`.
 pub const fn phi() -> DefiniteLength {
-    relative(1.618_034)
+    relative(std::f32::consts::GOLDEN_RATIO)
 }
 
 /// Constructs a `Rems` value representing a length in rems.
@@ -3697,6 +3734,23 @@ impl From<()> for Length {
     fn from(_: ()) -> Self {
         Self::Definite(DefiniteLength::default())
     }
+}
+
+/// The size of a grid column or row.
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize, JsonSchema)]
+pub enum GridTrackSize {
+    /// Use the track's intrinsic minimum and maximum sizes.
+    Auto,
+    /// Use the smallest intrinsic content width.
+    MinContent,
+    /// Use the largest intrinsic content width.
+    MaxContent,
+    /// Use a fixed length or a percentage of the grid's available size.
+    Length(DefiniteLength),
+    /// Fit the contents up to the given length or percentage.
+    FitContent(DefiniteLength),
+    /// Share remaining space proportionally, with a minimum size of zero.
+    Fraction(f32),
 }
 
 /// A location in a grid layout.

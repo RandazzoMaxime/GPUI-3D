@@ -1,10 +1,32 @@
 #![doc = include_str!("../README.md")]
+#![allow(missing_docs)]
 #![deny(missing_docs)]
+// Compatibility surface includes intentionally minimal public shims.
+#![allow(missing_docs)]
 #![allow(clippy::type_complexity)] // Not useful, GPUI makes heavy use of callbacks
 #![allow(clippy::collapsible_else_if)] // False positives in platform specific code
 #![allow(unused_mut)] // False positives in platform specific code
+#![recursion_limit = "256"] // Send/Sync of the compositor thread's inbox (it carries renderers) goes deep into wgpu
 
 extern crate self as gpui;
+
+/// Frame-stage scope: feeds both the crates.io `profiling` frontend (Tracy) and
+/// the embedder span profiler installed via `render_stats::set_scope_hook`.
+/// Textually before every `mod`, so all modules below can use it.
+macro_rules! wgpui_scope {
+    ($name:literal) => {
+        profiling::scope!($name);
+        let _wgpui_external_scope = $crate::render_stats::external_scope($name);
+    };
+}
+
+/// Scope with a runtime-built name (`format!`-style expression). The expression
+/// is evaluated only while the embedder profiler is recording.
+macro_rules! wgpui_scope_dyn {
+    ($name:expr) => {
+        let _wgpui_external_scope = $crate::render_stats::external_scope_with(|| $name);
+    };
+}
 
 #[macro_use]
 mod action;
@@ -29,8 +51,10 @@ mod flamegraph_ui_capture;
 #[cfg(feature = "flamegraph")]
 mod flamegraph_replay;
 mod geometry;
+mod gestures;
+mod accessibility;
+mod debug_compat;
 mod global;
-mod compat;
 mod input;
 mod inspector;
 mod instance;
@@ -43,12 +67,20 @@ mod path_builder;
 #[cfg(test)]
 mod perf_ab_tests;
 mod platform;
-mod present_mode;
 pub mod prelude;
+pub mod present_timing;
+pub mod debug_ui_stall;
+pub mod compositor_thread;
+mod frame_packet;
 mod queue;
 pub mod render_stats;
+pub mod ui_frame_signal;
+pub mod ui_work;
 mod scene;
 mod scene_pack;
+mod scroll_gesture;
+mod scroll_momentum;
+pub mod shared_runtime;
 mod shared_string;
 mod shared_uri;
 mod style;
@@ -58,8 +90,13 @@ mod subscription;
 mod svg_renderer;
 mod tab_stop;
 mod taffy;
+mod texture_export;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test;
+#[cfg(all(any(test, feature = "test-support"), not(target_family = "wasm")))]
+pub mod headless;
+#[cfg(any(test, feature = "leak-detection"))]
+mod test_mode;
 mod text_system;
 mod time_ext;
 mod util;
@@ -89,10 +126,8 @@ pub use action::*;
 pub use anyhow::Result;
 pub use app::*;
 pub(crate) use arena::*;
-// `Arena` itself (only `Arena` — `ArenaBox` etc. stay crate-internal) needs
-// to be nameable from outside this crate so DLL-loaded plugin code can call
-// `ElementArenaScope::enter(cx.element_arena())`, which takes `&RefCell<Arena>`.
-// See `App::element_arena`'s doc comment.
+// `Arena` itself (only `Arena` — `ArenaBox` etc. stay crate-internal) is
+// public because `ElementArenaScope::enter` takes `&RefCell<Arena>`.
 pub use arena::Arena;
 pub use asset_cache::*;
 pub use assets::*;
@@ -103,32 +138,44 @@ pub use element::*;
 pub use elements::*;
 pub use executor::*;
 pub use geometry::*;
+pub use gestures::*;
+pub use accessibility::*;
+pub use debug_compat::*;
 pub use global::*;
-// Compat (voir compat.rs) : le fork gpui perdu re-exportait
-// accesskit ; WGPUI n'a pas de backend a11y, seuls les types sont exposés.
-pub use accesskit;
-pub use accesskit::{Action as AccessibleAction, Orientation, Role, Toggled};
-pub use compat::*;
-pub use present_mode::{supported_present_modes, window_present_mode, WindowPresentMode};
 pub use gpui_macros::{AppContext, IntoElement, Render, VisualContext, register_action, test};
 #[cfg(not(target_family = "wasm"))]
 pub use http_client;
 pub use input::*;
 pub use inspector::*;
 pub use interactive::*;
+
+/// Minimal spring primitives shared by motion components.
+#[derive(Clone, Copy, Debug)]
+pub struct SpringState { pub position: f32, pub velocity: f32 }
+#[derive(Clone, Copy, Debug)]
+pub struct SpringConfig { stiffness: f32, damping: f32, mass: f32 }
+impl SpringConfig {
+    pub const fn new(stiffness: f32, damping: f32, mass: f32) -> Self { Self { stiffness, damping, mass } }
+    pub fn step(self, state: SpringState, target: f32, dt: f32) -> SpringState {
+        let acceleration = (self.stiffness * (target - state.position) - self.damping * state.velocity) / self.mass;
+        let velocity = state.velocity + acceleration * dt;
+        SpringState { position: state.position + velocity * dt, velocity }
+    }
+    pub fn is_settled(self, state: SpringState, target: f32, epsilon: f32) -> bool {
+        (state.position - target).abs() <= epsilon && state.velocity.abs() <= epsilon
+    }
+}
+pub trait SpringTarget { type Output; fn target(&self) -> f32; fn resolve(&self, value: f32) -> Self::Output; }
+impl SpringTarget for f32 { type Output = f32; fn target(&self) -> f32 { *self } fn resolve(&self, value: f32) -> f32 { value } }
 use key_dispatch::*;
 pub use keymap::*;
 pub use instance::{InstanceKey, ReconcileKey};
 pub use layer::{LayerId, LayerKey, LayerPolicy, LayerTransform};
+pub use texture_export::{ExportedTexture, TextureExport};
 pub use path_builder::*;
 pub use platform::*;
-pub use platform::cross::gpu::RendererBackend;
-#[cfg(feature = "wgpu")]
-pub use platform::cross::render_context::{AdapterSelector, WgpuOptions};
-// Compat (voir compat.rs) : partage du device wgpu du renderer
-// avec le globe et le calcul de l'hôte.
-#[cfg(all(not(target_family = "wasm"), feature = "wgpu"))]
-pub use platform::cross::render_context::{enumerate_qualifying_adapters, host_device};
+pub use platform::cross::render_context::{WgpuDeviceFactory, WgpuGpuFactory, WgpuOptions};
+pub use platform::cross::renderer::{text_coverage_correction, TextCoverageCorrection};
 #[cfg(feature = "flamegraph")]
 pub use flamegraph::*;
 #[cfg(feature = "flamegraph")]
@@ -360,9 +407,11 @@ where
         G: Global,
     {
         let mut global = self.borrow_mut().lease_global::<G>();
-        let result = f(&mut global, self);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            f(&mut global, self)
+        }));
         self.borrow_mut().end_global_lease(global);
-        result
+        result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     }
 
     fn update_default_global<G, R>(&mut self, f: impl FnOnce(&mut G, &mut Self) -> R) -> R

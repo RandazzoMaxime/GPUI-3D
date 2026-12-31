@@ -4,7 +4,7 @@
 
 # WGPUI
 
-## [WGPUI Website](https://pulsarnative.com/UI/)
+## [WGPUI Website](https://pulsarnative.com/UI/) · [Guide](https://pulsarnative.com/docs/wgpui)
 
 WGPUI is a fork of [gpui-ce](https://github.com/gpui-ce/gpui-ce) — itself a community fork of Zed's GPUI framework — with one central goal: **a single cross-platform rendering and windowing backend**. Where gpui-ce keeps per-OS code paths (Metal on macOS, Vulkan/D3D12 on Linux/Windows, Cocoa/Win32/Wayland windowing), WGPUI replaces all of that with a single [wgpu](https://github.com/gfx-rs/wgpu) + [winit](https://github.com/rust-windowing/winit) backend. The result is a framework that compiles and runs on Windows, macOS, Linux, and WebAssembly from one unified code path.
 
@@ -25,8 +25,8 @@ gpui-ce = { git = "https://github.com/Far-Beyond-Pulsar/wgpui", features = ["tes
 Imports use the `gpui` crate name as normal:
 
 ```rust
-use gpui-ce::prelude::*;
-use gpui-ce::{App, Application, Context, Render, Window, div, px};
+use gpui::prelude::*;
+use gpui::{App, Application, Context, Render, Window, div, px};
 ```
 
 ---
@@ -46,7 +46,7 @@ wgpu device/context around WGPUI, ensure you request the same feature set.
 ## Hello World
 
 ```rust
-use gpui-ce::{
+use gpui::{
     App, Application, Bounds, Context, SharedString, Window,
     WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
 };
@@ -212,8 +212,12 @@ div()
     .hover(|style| style.bg(colors.accent_hover))
     .active(|style| style.bg(colors.accent_active))
     .focus(|style| style.border_color(colors.accent))
+    // Change color gradually rather than at once.
+    .transition(Animation::new(Duration::from_millis(150)).with_easing(ease_out_quint()))
     .child("Click me")
 ```
+
+A transition covers the background, border color, shadows and opacity. For motion that does not come from a change of style, see [`with_animation`](#animations).
 
 Conditional styling:
 
@@ -322,13 +326,13 @@ Wrap any element with `.with_animation` to animate style properties over time:
 use gpui::{Animation, AnimationExt as _, Transformation, ease_in_out, bounce};
 use std::time::Duration;
 
-div()
+svg()
+    .path(icon_path.clone())
     .size_16()
-    .bg(colors.accent)
     .with_animation(
         "spin",
         Animation::new(Duration::from_secs(2)).repeat(),
-        |style, delta| style.with_transform(Transformation::rotate(percentage(delta))),
+        |svg, delta| svg.with_transformation(Transformation::rotate(percentage(delta))),
     )
 
 svg()
@@ -337,8 +341,8 @@ svg()
         "bounce",
         Animation::new(Duration::from_millis(800)).repeat(),
         move |svg, delta| {
-            let y = bounce(ease_in_out(delta)) * 20.0;
-            svg.with_transform(Transformation::translate(point(px(0.), px(-y))))
+            let y = bounce(ease_in_out)(delta) * 20.0;
+            svg.with_transformation(Transformation::translate(point(px(0.), px(-y))))
         },
     )
 ```
@@ -374,26 +378,31 @@ cargo run --example custom_drawing
 `WgpuSurface` lets you embed a raw wgpu render pass directly inside your UI tree. This is the unique capability that makes WGPUI suitable as a shell for 3D applications:
 
 ```rust
-use gpui::{wgpu_surface, WgpuSurfaceHandle};
+use gpui::{WgpuSurfaceHandle, wgpu_surface};
+
+// When the window opens:
+let surface = window
+    .create_wgpu_surface(800, 600, wgpu::TextureFormat::Rgba8UnormSrgb)
+    .expect("this platform cannot show a surface");
 
 impl Render for My3DView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let handle = self.surface_handle.clone();
+    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some((view, size)) = self.surface.back_view_with_size() {
+            // Draw on `surface.device()` and `surface.queue()`.
+            self.renderer.draw(&view, size);
+            drop(view);
+            self.surface.swap_buffers();
+        }
+        window.request_animation_frame();
         div()
             .size_full()
-            .child(
-                wgpu_surface(move |surface: WgpuSurfaceHandle| {
-                    handle.render(surface); // your wgpu draw calls here
-                })
-                .size_full(),
-            )
+            .child(wgpu_surface(self.surface.clone()).size_full())
     }
 }
 ```
 
 ```
 cargo run --example wgpu_surface_basic
-cargo run --example wgpu_surface       # full Helio scene renderer integration
 ```
 
 ### Text
@@ -450,6 +459,7 @@ window.dispatch_action(Save.boxed_clone(), cx);
 | Example | What it shows | Command |
 |---|---|---|
 | `hello_world` | Minimal app, basic layout and colors | `cargo run --example hello_world` |
+| `task_list` | A complete small app, explained in the [guide](https://pulsarnative.com/docs/wgpui) | `cargo run --example task_list` |
 | `layout` | Flexbox rows/columns, grid, common patterns | `cargo run --example layout` |
 | `styling` | Hover/active/focus states, conditional styles, theming | `cargo run --example styling` |
 | `interactive_elements` | Click, double-click, hover, drag events | `cargo run --example interactive_elements` |
@@ -459,7 +469,6 @@ window.dispatch_action(Save.boxed_clone(), cx);
 | `custom_drawing` | `canvas`, `PathBuilder`, `paint_quad` | `cargo run --example custom_drawing` |
 | `text` | Font sizes/weights, alignment, overflow, styled text | `cargo run --example text` |
 | `wgpu_surface_basic` | Minimal wgpu render pass inside UI | `cargo run --example wgpu_surface_basic` |
-| `wgpu_surface` | Helio 3D scene renderer embedded in UI | `cargo run --example wgpu_surface` |
 
 ### Legacy (reference)
 
@@ -497,7 +506,7 @@ The `test-support` feature provides `TestAppContext`, a headless context for uni
 
 ```toml
 [dev-dependencies]
-gpui = { git = "https://github.com/gpui-ce/wgpui", features = ["test-support"] }
+gpui-ce = { git = "https://github.com/Far-Beyond-Pulsar/wgpui", features = ["test-support"] }
 ```
 
 ```rust

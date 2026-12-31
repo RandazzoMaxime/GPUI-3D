@@ -15,9 +15,13 @@
 //! and Tailwind-like styling that you can use to build your own custom elements. Div is
 //! constructed by combining these two systems into an all-in-one element.
 
+use crate::accessibility::AccessibleActionListener;
+use crate::instance::{ElementInstance, SiblingSegments};
+use crate::layer::LayerItem;
+use crate::time_ext::Instant;
 use crate::util::ResultExt;
 use crate::{
-    AbsoluteLength, Action, AnyDrag, AnyElement, AnyTooltip, AnyView, App, Bounds, ClickEvent,
+    AbsoluteLength, Action, Animation, AnyDrag, AnyElement, AnyTooltip, AnyView, App, Bounds, ClickEvent,
     ContentMask, DispatchPhase, Display, Element, ElementGeometry, ElementId, Entity, EntityId,
     FocusHandle, FrameEffectCallback, Global, GlobalElementId, Hitbox, HitboxBehavior, HitboxId,
     InspectorElementId, InstanceKey, IntoElement, Invalidation, IsZero, KeyContext, KeyDownEvent,
@@ -27,7 +31,6 @@ use crate::{
     SharedString, Size, Style, StyleRefinement, Styled, Task, TooltipId, Visibility, Window,
     WindowControlArea, point, px, size,
 };
-use crate::instance::ElementInstance;
 use collections::{FxHashSet, HashMap};
 use refineable::Refineable;
 use smallvec::SmallVec;
@@ -46,7 +49,7 @@ use std::{
     time::Duration,
 };
 
-use super::ImageCacheProvider;
+use super::{ImageCacheProvider, transition::StyleTransition};
 
 const DRAG_THRESHOLD: f64 = 2.;
 const TOOLTIP_SHOW_DELAY: Duration = Duration::from_millis(500);
@@ -89,6 +92,10 @@ impl<T: 'static> DragMoveEvent<T> {
 }
 
 impl Interactivity {
+    fn accessible_properties(&mut self) -> &mut native_accesskit::Node {
+        Rc::make_mut(self.accessible_properties.get_or_insert_with(Rc::default))
+    }
+
     /// Create an `Interactivity`, capturing the caller location in debug mode.
     #[cfg(any(feature = "inspector", debug_assertions))]
     #[track_caller]
@@ -127,12 +134,14 @@ impl Interactivity {
         button: MouseButton,
         listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     ) {
+        let label = std::any::type_name_of_val(&listener);
         self.mouse_down_listeners
             .push(Box::new(move |event, phase, hitbox, window, cx| {
                 if phase == DispatchPhase::Bubble
                     && event.button == button
                     && hitbox.is_hovered(window)
                 {
+                    let _ui_work = crate::ui_work::enter(crate::ui_work::UiWork::Listener("mouse down", label));
                     (listener)(event, window, cx)
                 }
             }));
@@ -162,9 +171,11 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     ) {
+        let label = std::any::type_name_of_val(&listener);
         self.mouse_down_listeners
             .push(Box::new(move |event, phase, hitbox, window, cx| {
                 if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
+                    let _ui_work = crate::ui_work::enter(crate::ui_work::UiWork::Listener("mouse down", label));
                     (listener)(event, window, cx)
                 }
             }));
@@ -179,12 +190,14 @@ impl Interactivity {
         button: MouseButton,
         listener: impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
     ) {
+        let label = std::any::type_name_of_val(&listener);
         self.mouse_up_listeners
             .push(Box::new(move |event, phase, hitbox, window, cx| {
                 if phase == DispatchPhase::Bubble
                     && event.button == button
                     && hitbox.is_hovered(window)
                 {
+                    let _ui_work = crate::ui_work::enter(crate::ui_work::UiWork::Listener("mouse up", label));
                     (listener)(event, window, cx)
                 }
             }));
@@ -317,9 +330,11 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&ScrollWheelEvent, &mut Window, &mut App) + 'static,
     ) {
+        let label = std::any::type_name_of_val(&listener);
         self.scroll_wheel_listeners
             .push(Box::new(move |event, phase, hitbox, window, cx| {
                 if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
+                    let _ui_work = crate::ui_work::enter(crate::ui_work::UiWork::Listener("scroll wheel", label));
                     (listener)(event, window, cx);
                 }
             }));
@@ -353,6 +368,7 @@ impl Interactivity {
     ///
     /// See [`Context::listener`](crate::Context::listener) to get access to a view's state from this callback.
     pub fn on_action<A: Action>(&mut self, listener: impl Fn(&A, &mut Window, &mut App) + 'static) {
+        let label = std::any::type_name_of_val(&listener);
         let action_disc = crate::action_name_hash::<A>();
         self.action_listeners.push((
             TypeId::of::<A>(),
@@ -360,6 +376,7 @@ impl Interactivity {
             Box::new(move |action, phase, window, cx| {
                 let action = unsafe { &*(action as *const dyn Any as *const A) };
                 if phase == DispatchPhase::Bubble {
+                    let _ui_work = crate::ui_work::enter(crate::ui_work::UiWork::Listener("action", label));
                     (listener)(action, window, cx)
                 }
             }),
@@ -397,9 +414,11 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static,
     ) {
+        let label = std::any::type_name_of_val(&listener);
         self.key_down_listeners
             .push(Box::new(move |event, phase, window, cx| {
                 if phase == DispatchPhase::Bubble {
+                    let _ui_work = crate::ui_work::enter(crate::ui_work::UiWork::Listener("key down", label));
                     (listener)(event, window, cx)
                 }
             }));
@@ -426,9 +445,11 @@ impl Interactivity {
     ///
     /// See [`Context::listener`](crate::Context::listener) to get access to a view's state from this callback.
     pub fn on_key_up(&mut self, listener: impl Fn(&KeyUpEvent, &mut Window, &mut App) + 'static) {
+        let label = std::any::type_name_of_val(&listener);
         self.key_up_listeners
             .push(Box::new(move |event, phase, window, cx| {
                 if phase == DispatchPhase::Bubble {
+                    let _ui_work = crate::ui_work::enter(crate::ui_work::UiWork::Listener("key up", label));
                     listener(event, window, cx)
                 }
             }));
@@ -494,21 +515,11 @@ impl Interactivity {
     where
         Self: Sized,
     {
+        let label = std::any::type_name_of_val(&listener);
         self.click_listeners.push(Rc::new(move |event, window, cx| {
+            let _ui_work = crate::ui_work::enter(crate::ui_work::UiWork::Listener("click", label));
             listener(event, window, cx)
         }));
-    }
-
-    /// Compat (voir src/compat.rs) : clics « auxiliaires »
-    /// (boutons non principaux, à la façon de l'événement web `auxclick`).
-    pub fn on_aux_click(&mut self, listener: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static)
-    where
-        Self: Sized,
-    {
-        self.aux_click_listeners
-            .push(Rc::new(move |event, window, cx| {
-                listener(event, window, cx)
-            }));
     }
 
     /// On drag initiation, this callback will be used to create a new view to render the dragged value for a
@@ -645,116 +656,95 @@ pub trait InteractiveElement: Sized {
     /// Retrieve the interactivity state associated with this element
     fn interactivity(&mut self) -> &mut Interactivity;
 
-    // Compat (voir src/compat.rs) : API d'accessibilité du fork
-    // gpui perdu. WGPUI n'a pas de backend accesskit : no-ops assumés, les
-    // composants gardent leur annotation sémantique pour un futur backend.
-
-    /// Déclare le rôle accesskit de l'élément. No-op (pas de backend a11y).
-    fn role(self, _role: crate::Role) -> Self {
+    /// Set the author-provided identifier that accessibility clients can use to find this element.
+    /// Keep it stable and unique among siblings in the accessibility tree.
+    fn accessibility_id(mut self, id: impl Into<SharedString>) -> Self {
+        self.interactivity()
+            .accessible_properties()
+            .set_author_id(id.into().as_str());
         self
     }
 
-    /// Libellé d'accessibilité. No-op (pas de backend a11y).
-    fn aria_label(self, _label: impl Into<SharedString>) -> Self {
+    /// Set supplementary information to announce alongside the accessible label.
+    fn aria_description(mut self, description: impl Into<SharedString>) -> Self {
+        self.interactivity()
+            .accessible_properties()
+            .set_description(description.into().as_str());
         self
     }
 
-    /// État coché/décoché exposé à l'accessibilité. No-op.
-    fn aria_toggled(self, _state: impl Into<crate::Toggled>) -> Self {
+    /// Report the element's text value to accessibility clients.
+    fn aria_value(mut self, value: impl Into<SharedString>) -> Self {
+        self.interactivity()
+            .accessible_properties()
+            .set_value(value.into().as_str());
         self
     }
 
-    /// État déplié/replié exposé à l'accessibilité. No-op.
-    fn aria_expanded(self, _expanded: bool) -> Self {
+    /// Report the element's current numeric value.
+    fn aria_numeric_value(mut self, value: f64) -> Self {
+        self.interactivity()
+            .accessible_properties()
+            .set_numeric_value(value);
         self
     }
 
-    /// Valeur numérique courante exposée à l'accessibilité. No-op.
-    fn aria_numeric_value(self, _value: f64) -> Self {
+    /// Report the lower bound of the element's numeric value.
+    fn aria_min_numeric_value(mut self, value: f64) -> Self {
+        self.interactivity()
+            .accessible_properties()
+            .set_min_numeric_value(value);
         self
     }
 
-    /// Valeur numérique minimale exposée à l'accessibilité. No-op.
-    fn aria_min_numeric_value(self, _value: f64) -> Self {
+    /// Report the upper bound of the element's numeric value.
+    fn aria_max_numeric_value(mut self, value: f64) -> Self {
+        self.interactivity()
+            .accessible_properties()
+            .set_max_numeric_value(value);
         self
     }
 
-    /// Valeur numérique maximale exposée à l'accessibilité. No-op.
-    fn aria_max_numeric_value(self, _value: f64) -> Self {
+    /// Report the step size for the element's numeric value.
+    fn aria_numeric_value_step(mut self, step: f64) -> Self {
+        self.interactivity()
+            .accessible_properties()
+            .set_numeric_value_step(step);
         self
     }
 
-    /// Pas de la valeur numérique exposé à l'accessibilité. No-op.
-    fn aria_numeric_value_step(self, _step: f64) -> Self {
+    /// Report whether the element is expanded.
+    fn aria_expanded(mut self, expanded: bool) -> Self {
+        self.interactivity()
+            .accessible_properties()
+            .set_expanded(expanded);
         self
     }
 
-    /// État sélectionné exposé à l'accessibilité. No-op.
-    fn aria_selected(self, _selected: bool) -> Self {
+    /// Report whether the element is selected.
+    fn aria_selected(mut self, selected: bool) -> Self {
+        self.interactivity()
+            .accessible_properties()
+            .set_selected(selected);
         self
     }
 
-    /// Niveau hiérarchique (titre, arbre) exposé à l'accessibilité. No-op.
-    fn aria_level(self, _level: usize) -> Self {
+    /// Report the toggle state of the element.
+    fn aria_toggled(mut self, toggled: crate::accesskit::Toggled) -> Self {
+        self.interactivity()
+            .accessible_properties()
+            .set_toggled(toggled.into());
         self
     }
 
-    /// Nombre de lignes d'une table exposé à l'accessibilité. No-op.
-    fn aria_row_count(self, _count: usize) -> Self {
-        self
-    }
-
-    /// Nombre de colonnes d'une table exposé à l'accessibilité. No-op.
-    fn aria_column_count(self, _count: usize) -> Self {
-        self
-    }
-
-    /// Index de ligne d'une cellule exposé à l'accessibilité. No-op.
-    fn aria_row_index(self, _index: usize) -> Self {
-        self
-    }
-
-    /// Index de colonne d'une cellule exposé à l'accessibilité. No-op.
-    fn aria_column_index(self, _index: usize) -> Self {
-        self
-    }
-
-    /// Position dans l'ensemble (radio, onglet) exposée à l'accessibilité. No-op.
-    fn aria_position_in_set(self, _position: usize) -> Self {
-        self
-    }
-
-    /// Taille de l'ensemble (radio, onglet) exposée à l'accessibilité. No-op.
-    fn aria_size_of_set(self, _size: usize) -> Self {
-        self
-    }
-
-    /// Orientation exposée à l'accessibilité. No-op.
-    fn aria_orientation(self, _orientation: crate::Orientation) -> Self {
-        self
-    }
-
-    /// Écouteur d'action d'accessibilité. No-op (jamais déclenché).
-    fn on_a11y_action(
-        self,
-        _action: crate::AccessibleAction,
-        _listener: impl Fn(Option<&crate::accesskit::ActionData>, &mut Window, &mut App) + 'static,
-    ) -> Self {
-        self
-    }
-
-    /// Identifiant développeur exposé aux clients d'accessibilité. No-op.
-    fn accessibility_id(self, _id: impl Into<SharedString>) -> Self {
-        self
-    }
-
-    /// Texte de substitution exposé à l'accessibilité. No-op.
-    fn aria_placeholder(self, _placeholder: impl Into<SharedString>) -> Self {
-        self
-    }
-
-    /// Valeur textuelle exposée à l'accessibilité. No-op.
-    fn aria_value(self, _value: impl Into<SharedString>) -> Self {
+    /// Report whether the element is disabled and suppress accessibility actions while disabled.
+    fn aria_disabled(mut self, disabled: bool) -> Self {
+        let properties = self.interactivity().accessible_properties();
+        if disabled {
+            properties.set_disabled();
+        } else {
+            properties.clear_disabled();
+        }
         self
     }
 
@@ -819,7 +809,7 @@ pub trait InteractiveElement: Sized {
     fn key_context<C, E>(mut self, key_context: C) -> Self
     where
         C: TryInto<KeyContext, Error = E>,
-        E: Debug,
+        E: std::fmt::Display,
     {
         if let Some(key_context) = key_context.try_into().log_err() {
             self.interactivity().key_context = Some(key_context);
@@ -868,7 +858,9 @@ pub trait InteractiveElement: Sized {
     /// in the [`crate::VisualTestContext::debug_bounds`] map
     /// This is a noop in release builds
     fn debug_selector(mut self, f: impl FnOnce() -> String) -> Self {
-        self.interactivity().debug_selector = Some(f());
+        if crate::test_mode::active() {
+            self.interactivity().debug_selector = Some(f());
+        }
         self
     }
 
@@ -1212,16 +1204,28 @@ pub trait InteractiveElement: Sized {
 /// A trait for elements that want to use the standard GPUI interactivity features
 /// that require state.
 pub trait StatefulInteractiveElement: InteractiveElement {
-    /// Set this element to focusable.
-    fn focusable(mut self) -> Self {
-        self.interactivity().focusable = true;
+    /// Expose this identified control with the given accessibility role.
+    fn role(mut self, role: crate::Role) -> Self {
+        self.interactivity().accessibility_role = role;
         self
     }
 
-    /// Compat (voir src/compat.rs) : verrouille le scroll molette
-    /// sur un seul axe à la fois (voir `Style::restrict_scroll_to_axis`).
-    fn restrict_scroll_to_axis(mut self) -> Self {
-        self.interactivity().base_style.restrict_scroll_to_axis = Some(true);
+    /// Handle an accessibility action on this identified element. A `Click` handler takes
+    /// precedence over regular click listeners for accessibility requests.
+    fn on_a11y_action(
+        mut self,
+        action: crate::AccessibleAction,
+        listener: impl Fn(Option<&crate::accesskit::ActionData>, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.interactivity()
+            .accessible_action_listeners
+            .push((action.into(), Rc::new(listener)));
+        self
+    }
+
+    /// Set this element to focusable.
+    fn focusable(mut self) -> Self {
+        self.interactivity().focusable = true;
         self
     }
 
@@ -1345,7 +1349,7 @@ pub trait StatefulInteractiveElement: InteractiveElement {
     /// [`crate::layer::auto_layers_enabled`] for exactly what this does and
     /// does not buy on its own, and `docs/scroll-free-by-default.md` for the
     /// reasoning. In short: this is the *safe* half of "scroll should be
-    /// free" (instance reconciliation, persistent layout, local ordering for
+    /// free" (instance reconciliation, local ordering for
     /// this subtree — real wins with no correctness claim attached). It does
     /// NOT auto-enable the texture-retained overscroll buffer
     /// (`.layer_with_policy(LayerPolicy { overdraw_margin, .. })`), which
@@ -1377,6 +1381,25 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Change gradually, over the duration and with the easing of `animation`,
+    /// when the style of this element does: under the pointer, pressed, focused
+    /// or because it is rendered with another one.
+    ///
+    /// This covers the background, the border color, the shadows and the
+    /// opacity. Everything else changes at once, and so do gradients. An element
+    /// appears with the style it has, without a transition.
+    ///
+    /// The view that has the element is rendered for each frame of the
+    /// transition, so put many such elements in views of their own, or in ones
+    /// that are [cached](crate::AnyView::cached).
+    fn transition(mut self, animation: Animation) -> Self
+    where
+        Self: Sized,
+    {
+        self.interactivity().transition = Some(animation);
+        self
+    }
+
     /// Set the given styles to be applied when this element's group is active.
     fn group_active(
         mut self,
@@ -1402,19 +1425,6 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         Self: Sized,
     {
         self.interactivity().on_click(listener);
-        self
-    }
-
-    /// Compat (voir src/compat.rs) : équivalent fluent de
-    /// [`Interactivity::on_aux_click`] (clics de boutons non principaux).
-    fn on_aux_click(
-        mut self,
-        listener: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    ) -> Self
-    where
-        Self: Sized,
-    {
-        self.interactivity().on_aux_click(listener);
         self
     }
 
@@ -1557,6 +1567,7 @@ pub fn div() -> Div {
         prepaint_listener: None,
         on_frame: None,
         image_cache: None,
+        accessibility_label: None,
     }
 }
 
@@ -1567,9 +1578,16 @@ pub struct Div {
     prepaint_listener: Option<Box<dyn Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + 'static>>,
     on_frame: Option<FrameEffectCallback>,
     image_cache: Option<Box<dyn ImageCacheProvider>>,
+    accessibility_label: Option<Box<SharedString>>,
 }
 
 impl Div {
+    /// Preserve the label for accessibility metadata readers.
+    pub fn aria_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.accessibility_label = Some(Box::new(label.into()));
+        self
+    }
+
     /// Add a listener to be called when the children of this `Div` are prepainted.
     /// This allows you to store the [`Bounds`] of the children for later use.
     pub fn on_children_prepainted(
@@ -1635,6 +1653,7 @@ pub struct DivFrameState {
 /// reconciliation decision `prepaint` made — see [`ChildReconciliation`] for
 /// why `paint` must reuse this rather than deciding again.
 pub struct DivPrepaintState {
+    buffer_mask: Option<ContentMask<Pixels>>,
     hitbox: Option<Hitbox>,
     child_reconciliation: SmallVec<[ChildReconciliation; 2]>,
 }
@@ -1666,11 +1685,20 @@ enum ChildReconciliation {
     Contained,
     /// `prepaint` found this child unchanged and skipped its `prepaint`
     /// entirely. `paint` must likewise skip `child.paint` and instead replay
-    /// the retained items and paint range recorded under `key` in `layer`.
-    Reused { layer: LayerKey, key: InstanceKey },
+    /// the items and paint range of the record it validated.
+    ///
+    /// Copied out at prepaint: another element addressed by the same
+    /// `InstanceKey` and painted first overwrites the record with a range into
+    /// the frame being built, which must never index the rendered one.
+    Reused {
+        layer: LayerKey,
+        key: InstanceKey,
+        items: Vec<LayerItem>,
+        paint_range: Range<crate::PaintIndex>,
+    },
     /// `prepaint` ran this child's `prepaint` normally (rebuilding or seeing
     /// it for the first time) and computed everything an `ElementInstance`
-    /// needs *except* what only `paint` can observe (`paint_range`, `items`).
+    /// needs *except* what only `paint` can observe (`items`).
     ///
     /// Carried by value rather than written into `Layer::instances` at
     /// prepaint time, because the `Layer` record itself may not exist yet: it
@@ -1687,14 +1715,7 @@ enum ChildReconciliation {
         diff_key: Box<dyn ReconcileKey>,
         bounds: Bounds<Pixels>,
         content_mask: ContentMask<Pixels>,
-        prepaint_range: Range<crate::PrepaintStateIndex>,
         accessed_entities: FxHashSet<EntityId>,
-        /// This child's own Taffy node for this frame (#93) — whatever
-        /// `request_layout.child_layout_ids[i]` already resolved to, whether
-        /// freshly created or itself reused. Carried through rather than
-        /// re-derived so `ElementInstance::layout` always names the node this
-        /// frame actually used, matching every other field here.
-        layout: LayoutId,
     },
 }
 
@@ -1737,6 +1758,16 @@ impl Element for Div {
     type RequestLayoutState = DivFrameState;
     type PrepaintState = DivPrepaintState;
 
+    fn a11y_role(&self) -> Option<crate::Role> {
+        Some(self.interactivity.accessibility_role).filter(|role| *role != crate::Role::None)
+    }
+
+    fn write_a11y_info(&self, node: &mut crate::accesskit::Node) {
+        if let Some(label) = &self.accessibility_label {
+            node.set_label(label.as_str());
+        }
+    }
+
     fn id(&self) -> Option<ElementId> {
         self.interactivity.element_id.clone()
     }
@@ -1755,28 +1786,10 @@ impl Element for Div {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut child_layout_ids = SmallVec::new();
 
-        // #93: computed up front, before `self.interactivity` is borrowed by
-        // the `request_layout` call below — `Element::diff_key` takes `&self`
-        // as a whole (it reads `self.children` too, for the recursive
-        // fingerprint), which would conflict with that call's own `&mut
-        // self.interactivity` borrow if computed from inside it.
-        let diff_key = self.diff_key(window);
-
         let image_cache = self
             .image_cache
             .as_mut()
             .map(|provider| provider.provide(window, cx));
-
-        // #93: same identity this div would use as a `.layer()` root for
-        // `prepaint`/`paint` (see `Div::prepaint`'s `layer_key`) — computed
-        // here too so `layout_layer_stack` can mirror `hitbox_layer_stack`'s
-        // scoping one phase earlier.
-        let layer_key = self
-            .interactivity
-            .layer
-            .as_ref()
-            .zip(global_id)
-            .map(|(_, global_id)| LayerKey::from_global_element_id(global_id));
 
         // Containment window (#96, docs/scroll-free-by-default.md §0.-2):
         // set up once, read-only, before anything below takes `&mut
@@ -1788,31 +1801,33 @@ impl Element for Div {
         // second full pass over the child list every single frame — real
         // overhead at 10,000 children that a two-pass version was paying
         // whether or not anything actually changed.
-        let mut containment_window = self.interactivity.tracked_scroll_handle.as_ref().and_then(
-            |handle| {
-                let margin = self
-                    .interactivity
-                    .layer
-                    .as_ref()
-                    .map(|policy| policy.overdraw_margin)
-                    .filter(|margin| *margin != Size::default())?;
-                let viewport = handle.bounds().size;
-                if viewport.height <= px(0.) {
-                    // No prior frame to base an estimate on yet (first mount
-                    // before this container has ever been measured) — every
-                    // child gets a real layout this frame, same as always.
-                    return None;
-                }
-                Some(super::scroll_buffer::ContainmentWindow::new(
-                    handle.offset().y,
-                    viewport.height,
-                    margin.height,
-                ))
-            },
-        );
+        let mut containment_window =
+            self.interactivity
+                .tracked_scroll_handle
+                .as_ref()
+                .and_then(|handle| {
+                    let margin = self
+                        .interactivity
+                        .layer
+                        .as_ref()
+                        .map(|policy| policy.overdraw_margin)
+                        .filter(|margin| *margin != Size::default())?;
+                    let viewport = handle.bounds().size;
+                    if viewport.height <= px(0.) {
+                        // No prior frame to base an estimate on yet (first mount
+                        // before this container has ever been measured) — every
+                        // child gets a real layout this frame, same as always.
+                        return None;
+                    }
+                    Some(super::scroll_buffer::ContainmentWindow::new(
+                        handle.offset().y,
+                        viewport.height,
+                        margin.height,
+                    ))
+                });
         let mut child_contained: SmallVec<[bool; 2]> = SmallVec::new();
 
-        let mut request = |window: &mut Window| {
+        let request = |window: &mut Window| {
             self.interactivity.request_layout(
                 global_id,
                 inspector_id,
@@ -1823,11 +1838,7 @@ impl Element for Div {
                         child_layout_ids = self
                             .children
                             .iter_mut()
-                            .enumerate()
-                            .map(|(index, child)| {
-                                let id = child
-                                    .inner_id()
-                                    .unwrap_or(ElementId::InstanceSlot(index as u32));
+                            .map(|child| {
                                 let contained_size = containment_window.as_mut().and_then(|w| {
                                     match w.decide(child.inner_estimated_size(window)) {
                                         super::scroll_buffer::ChildContainment::Contained(size) => {
@@ -1845,32 +1856,11 @@ impl Element for Div {
                                     // already knew for free. `prepaint`/`paint`
                                     // must also skip this child; see
                                     // `child_contained` above.
-                                    //
-                                    // Deliberately NOT cached across frames
-                                    // (a `Layer::contained_layouts`-style
-                                    // per-instance Taffy-node cache was tried
-                                    // and reverted): this closure's freshly
-                                    // built `child_layout_ids` is discarded
-                                    // whenever `request_layout_or_reuse`
-                                    // below decides the *container's own*
-                                    // node is reusable — in that case a
-                                    // cached placeholder id would be a live,
-                                    // "touched" Taffy node with no parent
-                                    // wiring it in, which a later frame's
-                                    // reuse attempt turns into a real crash
-                                    // (`invalid SlotMap key used` once the
-                                    // orphan is eventually swept and its slot
-                                    // recycled). Fresh insertion is correct;
-                                    // it just isn't free — see
-                                    // docs/scroll-free-by-default.md §0.-3
-                                    // for the measured cost this leaves open.
                                     window.request_layout(
                                         Style {
                                             size: Size {
                                                 width: crate::Length::Definite(size.width.into()),
-                                                height: crate::Length::Definite(
-                                                    size.height.into(),
-                                                ),
+                                                height: crate::Length::Definite(size.height.into()),
                                             },
                                             ..Style::default()
                                         },
@@ -1878,36 +1868,18 @@ impl Element for Div {
                                         cx,
                                     )
                                 } else {
-                                    // #93: pushed for the sole purpose of letting
-                                    // this child's own `request_layout` — several
-                                    // stack frames down, inside `child.request_layout`
-                                    // — resolve `window.current_instance_key()` to
-                                    // its own path when it reaches its own
-                                    // `request_layout_or_reuse` call. Mirrors
-                                    // `prepaint_reconciled_child`'s identical push,
-                                    // one phase earlier, for the identical reason.
-                                    window.with_instance_slot(id, |window| {
-                                        child.request_layout(window, cx)
-                                    })
+                                    child.request_layout(window, cx)
                                 }
                             })
                             .collect::<SmallVec<_>>();
 
-                        window.request_layout_or_reuse(
-                            diff_key.as_deref(),
-                            style,
-                            child_layout_ids.iter().copied(),
-                            cx,
-                        )
+                        window.request_layout(style, child_layout_ids.iter().copied(), cx)
                     })
                 },
             )
         };
 
-        let layout_id = window.with_image_cache(image_cache, |window| match layer_key {
-            Some(key) => window.with_layout_layer(key, request),
-            None => request(window),
-        });
+        let layout_id = window.with_image_cache(image_cache, request);
 
         (
             layout_id,
@@ -1928,6 +1900,7 @@ impl Element for Div {
         window: &mut Window,
         cx: &mut App,
     ) -> DivPrepaintState {
+        let mut buffer_mask = None;
         let has_prepaint_listener = self.prepaint_listener.is_some();
         let mut children_bounds = Vec::with_capacity(if has_prepaint_listener {
             request_layout.child_layout_ids.len()
@@ -2027,8 +2000,11 @@ impl Element for Div {
                     // of re-recording.
                     let mut buffer_record_margin: Option<Size<Pixels>> = None;
                     if is_scroll_container {
-                        let frame =
-                            super::scroll_buffer::prepare_scroll_buffer(window, scroll_offset);
+                        let frame = super::scroll_buffer::prepare_scroll_buffer(
+                            window,
+                            bounds,
+                            scroll_offset,
+                        );
                         if matches!(frame, super::scroll_buffer::ScrollBufferFrame::Skip) {
                             return hitbox;
                         }
@@ -2089,36 +2065,41 @@ impl Element for Div {
                             mask.bounds = crate::layer::inflate_bounds(mask.bounds, margin);
                             mask
                         });
+                    buffer_mask = widened_mask;
 
                     let mut paint_children = |window: &mut Window| {
                         window.with_element_offset(scroll_offset, |window| {
-                        for (index, (child, child_layout_id)) in self
-                            .children
-                            .iter_mut()
-                            .zip(request_layout.child_layout_ids.iter().copied())
-                            .enumerate()
-                        {
-                            if request_layout
-                                .child_contained
-                                .get(index)
-                                .copied()
-                                .unwrap_or(false)
+                            let mut segments = SiblingSegments::default();
+                            for (index, (child, child_layout_id)) in self
+                                .children
+                                .iter_mut()
+                                .zip(request_layout.child_layout_ids.iter().copied())
+                                .enumerate()
                             {
-                                child_reconciliation.push(ChildReconciliation::Contained);
-                                continue;
+                                let segment = segments.segment(index, child.inner_id());
+                                if request_layout
+                                    .child_contained
+                                    .get(index)
+                                    .copied()
+                                    .unwrap_or(false)
+                                {
+                                    child_reconciliation.push(ChildReconciliation::Contained);
+                                    continue;
+                                }
+                                child_reconciliation.push(prepaint_reconciled_child(
+                                    segment,
+                                    child,
+                                    child_layout_id,
+                                    window,
+                                    cx,
+                                ));
                             }
-                            child_reconciliation.push(prepaint_reconciled_child(
-                                index,
-                                child,
-                                child_layout_id,
-                                window,
-                                cx,
-                            ));
-                        }
                         })
                     };
                     match widened_mask {
-                        Some(mask) => window.with_content_mask_unclamped(Some(mask), paint_children),
+                        Some(mask) => {
+                            window.with_content_mask_unclamped(Some(mask), paint_children)
+                        }
                         None => paint_children(window),
                     }
 
@@ -2137,6 +2118,7 @@ impl Element for Div {
         };
 
         DivPrepaintState {
+            buffer_mask,
             hitbox,
             child_reconciliation,
         }
@@ -2159,6 +2141,7 @@ impl Element for Div {
             .map(|provider| provider.provide(window, cx));
 
         let hitbox = prepaint_state.hitbox.clone();
+        let buffer_mask = prepaint_state.buffer_mask;
         // Owned, not borrowed: `paint_reconciled_child`'s `Rebuilt` arm needs
         // to move each `ChildReconciliation`'s captured `diff_key` (a
         // `Box<dyn ReconcileKey>`, uncloneable by design) into the
@@ -2203,10 +2186,13 @@ impl Element for Div {
                             return;
                         }
 
-                        for (child, reconciliation) in children.iter_mut().zip(child_reconciliation)
-                        {
-                            paint_reconciled_child(child, reconciliation, window, cx);
-                        }
+                        super::scroll_buffer::with_buffer_mask(window, buffer_mask, |window| {
+                            for (child, reconciliation) in
+                                children.iter_mut().zip(child_reconciliation)
+                            {
+                                paint_reconciled_child(child, reconciliation, window, cx);
+                            }
+                        });
                     },
                 )
             };
@@ -2266,7 +2252,11 @@ impl Element for Div {
         // limitation of this phase, not a correctness compromise — divs with
         // static styling, which dominate any real layer's subtree, still
         // benefit fully.
-        if self.interactivity.hover_style.is_some()
+        //
+        // One with a transition can look different although its authored style
+        // is the same, too.
+        if self.interactivity.transition.is_some()
+            || self.interactivity.hover_style.is_some()
             || self.interactivity.group_hover_style.is_some()
             || self.interactivity.active_style.is_some()
             || self.interactivity.group_active_style.is_some()
@@ -2336,7 +2326,7 @@ impl Element for Div {
 /// static-shaped tree still surfaces at every ancestor that has to decide
 /// whether it can skip its own `prepaint`/`paint`.
 ///
-/// A fix for a real bug (found while designing #93): the previous version of
+/// A fix for a real bug: the previous version of
 /// this key recorded only `Option<ElementId>` per slot — identity and type,
 /// never content. A `Div` with no id and static style, wrapping a `Text`
 /// child whose *content* changed, compared equal against last frame and
@@ -2537,7 +2527,7 @@ fn warn_unbounded_buffered_refill_once(child_count: usize) {
 /// `InstanceKey`, and gated by `diff_key` equality instead of `dirty_views`
 /// membership.
 fn prepaint_reconciled_child(
-    index: usize,
+    segment: ElementId,
     child: &mut AnyElement,
     child_layout_id: LayoutId,
     window: &mut Window,
@@ -2552,11 +2542,7 @@ fn prepaint_reconciled_child(
         return ChildReconciliation::Untracked;
     }
 
-    let id = child
-        .inner_id()
-        .unwrap_or(ElementId::InstanceSlot(index as u32));
-
-    window.with_instance_slot(id, |window| {
+    window.with_instance_slot(segment, |window| {
         let key = window.current_instance_key();
         // Bounds come from the already-computed Taffy layout — available
         // regardless of whether this child's own `prepaint` runs, since
@@ -2579,57 +2565,61 @@ fn prepaint_reconciled_child(
         }
 
         let mut reject_reason = RejectReason::NoRetainedInstance;
-        let reusable = new_diff_key.as_ref().is_some_and(|new_key| {
-            let Some(retained) = window
+        let reusable = new_diff_key.as_ref().and_then(|new_key| {
+            // A window-scope refresh discards every record, as it does a cached
+            // view's: what one holds (atlas tiles, theme colors) may be gone.
+            if window.replay_invalidated() {
+                return None;
+            }
+            let retained = window
                 .layers
                 .get(&layer_key)
-                .and_then(|layer| layer.instances.get(&key))
-            else {
-                return false;
-            };
+                .and_then(|layer| layer.instances.get(&key))?;
             if new_key.compare(retained.diff_key.as_ref()) != Invalidation::empty() {
                 reject_reason = RejectReason::DiffKeyChanged;
-                return false;
+                return None;
             }
             // No partial-translate reuse in this phase — an exact match only,
             // same as `AnyViewState::cache_key.bounds`.
             if retained.bounds != bounds || retained.content_mask != content_mask {
                 reject_reason = RejectReason::BoundsOrMaskChanged;
-                return false;
+                return None;
             }
             if window.accessed_entity_invalidated(&retained.accessed_entities) {
                 reject_reason = RejectReason::DependencyChanged;
-                return false;
+                return None;
             }
-            // Bounds-checked the same way `AnyView::prepaint` checks
-            // `AnyViewState`'s ranges before committing to reuse — a stale
-            // range is a rebuild, never a crash.
-            if window
-                .invalid_reuse_range(&retained.prepaint_range, &retained.paint_range)
-                .is_some()
-            {
+            // Last frame must still hold this instance's ranges, and they are
+            // bounds-checked the same way `AnyView::prepaint` checks a view's —
+            // otherwise it is a rebuild, never a crash.
+            let ranges = window
+                .instance_ranges(layer_key, key)
+                .filter(|(prepaint, paint)| window.invalid_reuse_range(prepaint, paint).is_none());
+            if ranges.is_none() {
                 reject_reason = RejectReason::StaleRange;
-                return false;
             }
-            true
+            ranges.map(|ranges| (ranges, retained.items.clone()))
         });
 
-        if reusable {
-            // Re-fetch rather than holding the borrow from `is_some_and`
-            // above across the mutation below.
-            let range = window.layers[&layer_key].instances[&key]
-                .prepaint_range
-                .clone();
+        if let Some(((range, paint_range), items)) = reusable {
             crate::render_stats::count("instance: reused");
-            let _t = crate::render_stats::scope("instance: reuse");
+            let _t = crate::render_stats::scope_stats_only("instance: reuse");
+            let prepaint_start = window.prepaint_index();
             window.reuse_prepaint(range.clone());
             // `on_frame` effects must keep firing every frame regardless of
-            // reconciliation, for exactly the reason phase 3 introduced them
-            // — see `Element::on_frame`'s doc comment.
-            window.replay_frame_effects(&range, cx);
+            // reconciliation, for exactly the reason phase 3 introduced them —
+            // see `Element::on_frame`'s doc comment. Not inside an isolated
+            // view re-rendered in place: the walk that follows replays them.
+            if !window.isolated_rerendering {
+                window.replay_frame_effects(&range, cx);
+            }
+            let prepaint_end = window.prepaint_index();
+            window.record_instance_prepaint(layer_key, key, prepaint_start..prepaint_end);
             return ChildReconciliation::Reused {
                 layer: layer_key,
                 key,
+                items,
+                paint_range,
             };
         }
 
@@ -2660,12 +2650,13 @@ fn prepaint_reconciled_child(
                 crate::render_stats::count("instance: rebuilt (stale range)")
             }
         }
-        let _t = crate::render_stats::scope("instance: rebuild");
+        let _t = crate::render_stats::scope_stats_only("instance: rebuild");
         let prepaint_start = window.prepaint_index();
         let (_, accessed_entities) = cx.detect_accessed_entities(|cx| {
             child.prepaint(window, cx);
         });
         let prepaint_end = window.prepaint_index();
+        window.record_instance_prepaint(layer_key, key, prepaint_start..prepaint_end);
 
         // Not written into `layer.instances` here — see `ChildReconciliation::Rebuilt`'s
         // doc comment for why that has to wait for `paint`.
@@ -2675,9 +2666,7 @@ fn prepaint_reconciled_child(
             diff_key,
             bounds,
             content_mask,
-            prepaint_range: prepaint_start..prepaint_end,
             accessed_entities,
-            layout: child_layout_id,
         }
     })
 }
@@ -2697,26 +2686,18 @@ fn paint_reconciled_child(
             child.paint(window, cx);
         }
         ChildReconciliation::Contained => {}
-        ChildReconciliation::Reused { layer, key } => {
+        ChildReconciliation::Reused {
+            layer,
+            key,
+            items,
+            paint_range,
+        } => {
             crate::render_stats::count("instance: reused (paint)");
-            // The layer record cannot have been evicted since `prepaint` saw
-            // it moments ago in this same draw — eviction only runs once, at
-            // the end of `Window::draw`, after both walks. Handled
-            // defensively rather than with an `expect`, in keeping with this
-            // phase's "a miss is a rebuild, never a crash" discipline: a
-            // vanished entry just paints nothing for this child this frame,
-            // which self-corrects next frame when its `diff_key` no longer
-            // matches anything and it rebuilds.
-            let Some((items, paint_range)) = window
-                .layers
-                .get(&layer)
-                .and_then(|layer| layer.instances.get(&key))
-                .map(|instance| (instance.items.clone(), instance.paint_range.clone()))
-            else {
-                return;
-            };
+            let paint_start = window.paint_index();
             window.reuse_paint_except_scene(&paint_range);
             window.replay_instance_items(&items);
+            let paint_end = window.paint_index();
+            window.record_instance_paint(layer, key, paint_start..paint_end);
         }
         ChildReconciliation::Rebuilt {
             layer,
@@ -2724,9 +2705,7 @@ fn paint_reconciled_child(
             diff_key,
             bounds,
             content_mask,
-            prepaint_range,
             accessed_entities,
-            layout,
         } => {
             let paint_start = window.paint_index();
             let items_start = window.captured_len();
@@ -2734,6 +2713,7 @@ fn paint_reconciled_child(
             let paint_end = window.paint_index();
             let items_end = window.captured_len();
             let items = window.captured_slice(items_start..items_end);
+            window.record_instance_paint(layer, key, paint_start..paint_end);
 
             // The `Layer` record is guaranteed to exist by now: this whole
             // child walk is nested inside the `record_layer` call that
@@ -2747,11 +2727,8 @@ fn paint_reconciled_child(
                         diff_key,
                         bounds,
                         content_mask,
-                        prepaint_range,
-                        paint_range: paint_start..paint_end,
                         items,
                         accessed_entities,
-                        layout,
                     },
                 );
             }
@@ -2771,6 +2748,9 @@ impl IntoElement for Div {
 /// interactivity in the `Div` element.
 #[derive(Default)]
 pub struct Interactivity {
+    pub(crate) accessibility_role: crate::Role,
+    pub(crate) accessible_properties: Option<Rc<native_accesskit::Node>>,
+    pub(crate) accessible_action_listeners: Vec<(native_accesskit::Action, AccessibleActionListener)>,
     /// The element ID of the element. In id is required to support a stateful subset of the interactivity such as on_click.
     pub element_id: Option<ElementId>,
     /// Whether the element was clicked. This will only be present after layout.
@@ -2798,6 +2778,7 @@ pub struct Interactivity {
     pub(crate) group_drag_over_styles: Vec<(TypeId, GroupStyle)>,
     pub(crate) active_style: Option<Box<StyleRefinement>>,
     pub(crate) group_active_style: Option<GroupStyle>,
+    pub(crate) transition: Option<Animation>,
     pub(crate) drag_over_styles: Vec<(
         TypeId,
         Box<dyn Fn(&dyn Any, &mut Window, &mut App) -> StyleRefinement>,
@@ -2816,7 +2797,6 @@ pub struct Interactivity {
     pub(crate) drop_listeners: Vec<(TypeId, DropListener)>,
     pub(crate) can_drop_predicate: Option<CanDropPredicate>,
     pub(crate) click_listeners: Vec<ClickListener>,
-    pub(crate) aux_click_listeners: Vec<ClickListener>,
     pub(crate) drag_listener: Option<(Arc<dyn Any>, DragListener)>,
     pub(crate) hover_listener: Option<Box<dyn Fn(&bool, &mut Window, &mut App)>>,
     pub(crate) tooltip_builder: Option<TooltipBuilder>,
@@ -3000,19 +2980,20 @@ impl Interactivity {
                     // wait until *after* that read, scoped to just the child
                     // loop — see `Div::prepaint`'s own buffered-frame
                     // handling.
-                    let overflow_mask = style
-                        .overflow_mask(bounds, window.rem_size())
-                        .map(|mut mask| {
-                            if let Some(policy) = self.layer
-                                && policy.buffers_scroll()
-                            {
-                                mask.bounds = crate::layer::inflate_bounds(
-                                    mask.bounds,
-                                    policy.overdraw_margin,
-                                );
-                            }
-                            mask
-                        });
+                    let overflow_mask =
+                        style
+                            .overflow_mask(bounds, window.rem_size())
+                            .map(|mut mask| {
+                                if let Some(policy) = self.layer
+                                    && policy.buffers_scroll()
+                                {
+                                    mask.bounds = crate::layer::inflate_bounds(
+                                        mask.bounds,
+                                        policy.overdraw_margin,
+                                    );
+                                }
+                                mask
+                            });
                     window.with_content_mask(overflow_mask, |window| {
                         let hitbox = if self.should_insert_hitbox(&style, window, cx) {
                             Some(window.insert_hitbox(bounds, self.hitbox_behavior))
@@ -3020,8 +3001,7 @@ impl Interactivity {
                             None
                         };
 
-                        let scroll_offset =
-                            self.clamp_scroll_position(bounds, &style, window, cx);
+                        let scroll_offset = self.clamp_scroll_position(bounds, &style, window, cx);
                         let result = f(&style, scroll_offset, hitbox, window, cx);
                         (result, element_state)
                     })
@@ -3046,8 +3026,8 @@ impl Interactivity {
             || !self.mouse_up_listeners.is_empty()
             || !self.mouse_down_listeners.is_empty()
             || !self.mouse_move_listeners.is_empty()
+            || self.accessibility_role != crate::Role::None
             || !self.click_listeners.is_empty()
-            || !self.aux_click_listeners.is_empty()
             || !self.scroll_wheel_listeners.is_empty()
             || self.drag_listener.is_some()
             || !self.drop_listeners.is_empty()
@@ -3138,7 +3118,25 @@ impl Interactivity {
                 let mut element_state =
                     element_state.map(|element_state| element_state.unwrap_or_default());
 
-                let style = self.compute_style_internal(hitbox, element_state.as_mut(), window, cx);
+                let mut style =
+                    self.compute_style_internal(hitbox, element_state.as_mut(), window, cx);
+                if let Some(element_state) = element_state.as_mut() {
+                    match self.transition.as_ref() {
+                        Some(animation) => {
+                            let changing = StyleTransition::advance(
+                                &mut element_state.transition,
+                                &mut style,
+                                animation,
+                                Instant::now(),
+                                bounds.intersects(&window.content_mask().bounds),
+                            );
+                            if changing {
+                                window.request_animation_frame();
+                            }
+                        }
+                        None => element_state.transition = None,
+                    }
+                }
 
                 // Phase 5 (issue #61): record this element's final, hover/
                 // focus/drag-inclusive resolved style for an in-progress
@@ -3153,13 +3151,29 @@ impl Interactivity {
                     window
                         .next_frame
                         .debug_bounds
-                        .insert(debug_selector.clone(), bounds);
+                        .push((debug_selector.clone(), bounds));
                 }
 
                 self.paint_hover_group_handler(window, cx);
 
+                // Element paint registers the control before its final style is resolved.
+                if style.visibility == Visibility::Hidden || style.display == Display::None {
+                    window
+                        .next_frame
+                        .accessible_controls
+                        .pop_if(|control| Some(&control.element) == global_id);
+                }
                 if style.visibility == Visibility::Hidden {
                     return ((), element_state);
+                }
+
+                if let Some(control) = window.next_frame.accessible_controls.last_mut()
+                    && Some(&control.element) == global_id
+                {
+                    control.properties = self.accessible_properties.clone();
+                    control.focus = self.tracked_focus_handle.clone();
+                    control.listeners = self.click_listeners.clone();
+                    control.action_listeners = mem::take(&mut self.accessible_action_listeners);
                 }
 
                 let mut tab_group = None;
@@ -3410,9 +3424,9 @@ impl Interactivity {
             })
         }
 
-        for listener in self.scroll_wheel_listeners.drain(..) {
+        for (index, listener) in self.scroll_wheel_listeners.drain(..).enumerate() {
             let hitbox = hitbox.clone();
-            window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
+            window.on_element_scroll_event(index, move |event, phase, window, cx| {
                 listener(event, phase, &hitbox, window, cx);
             })
         }
@@ -3436,7 +3450,6 @@ impl Interactivity {
         let mut drag_listener = mem::take(&mut self.drag_listener);
         let drop_listeners = mem::take(&mut self.drop_listeners);
         let click_listeners = mem::take(&mut self.click_listeners);
-        let aux_click_listeners = mem::take(&mut self.aux_click_listeners);
         let can_drop_predicate = mem::take(&mut self.can_drop_predicate);
 
         if !drop_listeners.is_empty() {
@@ -3537,17 +3550,23 @@ impl Interactivity {
                     .clicked_state
                     .get_or_insert_with(Default::default)
                     .clone();
+                // A press and a release change only this element's pending
+                // click, which its own view may show (an `:active` style is
+                // handled the same way below). Repaint that view, not the
+                // window: `Window::refresh` here rebuilt every cached view in
+                // the window twice per click.
+                let owner_view = window.current_view();
 
                 window.on_mouse_event({
                     let pending_mouse_down = pending_mouse_down.clone();
                     let hitbox = hitbox.clone();
-                    move |event: &MouseDownEvent, phase, window, _cx| {
+                    move |event: &MouseDownEvent, phase, window, cx| {
                         if phase == DispatchPhase::Bubble
                             && event.button == MouseButton::Left
                             && hitbox.is_hovered(window)
                         {
                             *pending_mouse_down.borrow_mut() = Some(event.clone());
-                            window.refresh();
+                            cx.notify(owner_view);
                         }
                     }
                 });
@@ -3625,10 +3644,12 @@ impl Interactivity {
                         // so that it happens even if another event handler stops
                         // propagation.
                         DispatchPhase::Capture => {
+                            // Stopped bubbling can leave a press from a previous release.
+                            captured_mouse_down = None;
                             let mut pending_mouse_down = pending_mouse_down.borrow_mut();
                             if pending_mouse_down.is_some() && hitbox.is_hovered(window) {
                                 captured_mouse_down = pending_mouse_down.take();
-                                window.refresh();
+                                cx.notify(owner_view);
                             } else if pending_mouse_down.is_some() {
                                 // Clear the pending mouse down event (without firing click handlers)
                                 // if the hitbox is not being hovered.
@@ -3636,7 +3657,7 @@ impl Interactivity {
                                 // immediately after being clicked.
                                 // See https://github.com/zed-industries/zed/issues/24600 for more details
                                 pending_mouse_down.take();
-                                window.refresh();
+                                cx.notify(owner_view);
                             }
                         }
                         // Fire click handlers during the bubble phase.
@@ -3649,52 +3670,6 @@ impl Interactivity {
                                 for listener in &click_listeners {
                                     listener(&mouse_click, window, cx);
                                 }
-                            }
-                        }
-                    }
-                });
-            }
-
-            // Compat (voir src/compat.rs) : clic auxiliaire =
-            // appui puis relâchement du même bouton non principal sur
-            // l'élément, sans passer par le pipeline clic/drag principal.
-            if !aux_click_listeners.is_empty() {
-                let pending_aux_mouse_down = element_state
-                    .pending_aux_mouse_down
-                    .get_or_insert_with(Default::default)
-                    .clone();
-
-                window.on_mouse_event({
-                    let pending_aux_mouse_down = pending_aux_mouse_down.clone();
-                    let hitbox = hitbox.clone();
-                    move |event: &MouseDownEvent, phase, window, _cx| {
-                        if phase == DispatchPhase::Bubble
-                            && event.button != MouseButton::Left
-                            && hitbox.is_hovered(window)
-                        {
-                            *pending_aux_mouse_down.borrow_mut() = Some(event.clone());
-                            window.refresh();
-                        }
-                    }
-                });
-
-                window.on_mouse_event({
-                    let hitbox = hitbox.clone();
-                    move |event: &MouseUpEvent, phase, window, cx| {
-                        if phase != DispatchPhase::Bubble {
-                            return;
-                        }
-                        let mouse_down = pending_aux_mouse_down.borrow_mut().take();
-                        if let Some(mouse_down) = mouse_down
-                            && mouse_down.button == event.button
-                            && hitbox.is_hovered(window)
-                        {
-                            let mouse_click = ClickEvent::Mouse(MouseClickEvent {
-                                down: mouse_down,
-                                up: event.clone(),
-                            });
-                            for listener in &aux_click_listeners {
-                                listener(&mouse_click, window, cx);
                             }
                         }
                     }
@@ -3744,14 +3719,12 @@ impl Interactivity {
                 let build_tooltip = Rc::new(move |window: &mut Window, cx: &mut App| {
                     Some(((tooltip_builder.build)(window, cx), tooltip_is_hoverable))
                 });
-                // Use bounds instead of testing hitbox since this is called during prepaint.
                 let check_is_hovered_during_prepaint = Rc::new({
                     let pending_mouse_down = pending_mouse_down.clone();
-                    let source_bounds = hitbox.bounds;
+                    let hitbox = hitbox.clone();
                     move |window: &Window| {
                         pending_mouse_down.borrow().is_none()
-                            && source_bounds.contains(&window.mouse_position())
-                            && !window.is_bounds_occluded(source_bounds)
+                            && window.is_hovered_in_next_frame(&hitbox)
                     }
                 });
                 let check_is_hovered = Rc::new({
@@ -3774,11 +3747,17 @@ impl Interactivity {
                 .clicked_state
                 .get_or_insert_with(Default::default)
                 .clone();
+            // The pressed/released `:active` style is read by this element's own
+            // view, so only that view needs to repaint. `window.refresh()` here
+            // discarded every cached view in the window on each press and each
+            // release of any element with an active style (a ~10-19 ms rebuild
+            // of the whole editor, twice per click).
+            let owner_view = window.current_view();
             if active_state.borrow().is_clicked() {
-                window.on_mouse_event(move |_: &MouseUpEvent, phase, window, _cx| {
+                window.on_mouse_event(move |_: &MouseUpEvent, phase, _window, cx| {
                     if phase == DispatchPhase::Capture {
                         *active_state.borrow_mut() = ElementClickedState::default();
-                        window.refresh();
+                        cx.notify(owner_view);
                     }
                 });
             } else {
@@ -3787,7 +3766,7 @@ impl Interactivity {
                     .as_ref()
                     .and_then(|group_active| GroupHitboxes::get(&group_active.group, cx));
                 let hitbox = hitbox.clone();
-                window.on_mouse_event(move |_: &MouseDownEvent, phase, window, _cx| {
+                window.on_mouse_event(move |_: &MouseDownEvent, phase, window, cx| {
                     if phase == DispatchPhase::Bubble && !window.default_prevented() {
                         let group_hovered = active_group_hitbox
                             .is_some_and(|group_hitbox_id| group_hitbox_id.is_hovered(window));
@@ -3797,7 +3776,7 @@ impl Interactivity {
                                 group: group_hovered,
                                 element: element_hovered,
                             };
-                            window.refresh();
+                            cx.notify(owner_view);
                         }
                     }
                 });
@@ -3866,13 +3845,22 @@ impl Interactivity {
             let overflow = style.overflow;
             let allow_concurrent_scroll = style.allow_concurrent_scroll;
             let restrict_scroll_to_axis = style.restrict_scroll_to_axis;
+            let line_height = window.line_height();
+            let padding = style
+                .padding
+                .to_pixels(hitbox.bounds.size.into(), window.rem_size());
+            let scroll_max = (self.content_size
+                + size(padding.left + padding.right, padding.top + padding.bottom)
+                - hitbox.bounds.size)
+                .map(|pixels| (pixels * 100.).round() / 100.)
+                .max(&Default::default());
             let hitbox = hitbox.clone();
             let current_view = window.current_view();
-            window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
+            window.on_scroll_event_for_state(&scroll_offset.clone(), move |event, phase, window, cx| {
                 if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
                     let mut scroll_offset = scroll_offset.borrow_mut();
                     let old_scroll_offset = *scroll_offset;
-                    let delta = event.delta.overflow_pixel_delta();
+                    let delta = event.delta.pixel_delta(line_height);
 
                     let mut delta_x = Pixels::ZERO;
                     if overflow.x == Overflow::Scroll {
@@ -3897,9 +3885,11 @@ impl Interactivity {
                             delta_x = Pixels::ZERO;
                         }
                     }
-                    scroll_offset.y += delta_y;
-                    scroll_offset.x += delta_x;
+                    scroll_offset.y = (scroll_offset.y + delta_y).clamp(-scroll_max.height, px(0.));
+                    scroll_offset.x = (scroll_offset.x + delta_x).clamp(-scroll_max.width, px(0.));
                     if *scroll_offset != old_scroll_offset {
+                        cx.stop_propagation();
+                        window.invalidate_scrolled_layer(&hitbox);
                         cx.notify(current_view);
                     }
                 }
@@ -4030,12 +4020,10 @@ pub struct InteractiveElementState {
     pub(crate) focus_handle: Option<FocusHandle>,
     pub(crate) clicked_state: Option<Rc<RefCell<ElementClickedState>>>,
     pub(crate) hover_state: Option<Rc<RefCell<bool>>>,
-    pub(crate) drag_hover_state: Option<Rc<RefCell<HashMap<TypeId, bool>>>>,
-    pub(crate) mouse_enter_leave_state: Option<Rc<RefCell<bool>>>,
     pub(crate) pending_mouse_down: Option<Rc<RefCell<Option<MouseDownEvent>>>>,
-    pub(crate) pending_aux_mouse_down: Option<Rc<RefCell<Option<MouseDownEvent>>>>,
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
     pub(crate) active_tooltip: Option<Rc<RefCell<Option<ActiveTooltip>>>>,
+    pub(crate) transition: Option<StyleTransition>,
 }
 
 /// Whether or not the element or a group that contains it is clicked by the mouse.
@@ -4072,19 +4060,21 @@ pub(crate) enum ActiveTooltip {
 
 pub(crate) fn clear_active_tooltip(
     active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>,
-    window: &mut Window,
+    owner_view: EntityId,
+    cx: &mut App,
 ) {
     match active_tooltip.borrow_mut().take() {
-        None => {}
-        Some(ActiveTooltip::WaitingForShow { .. }) => {}
-        Some(ActiveTooltip::Visible { .. }) => window.refresh(),
-        Some(ActiveTooltip::WaitingForHide { .. }) => window.refresh(),
+        None | Some(ActiveTooltip::WaitingForShow { .. }) => {}
+        Some(ActiveTooltip::Visible { .. } | ActiveTooltip::WaitingForHide { .. }) => {
+            cx.notify(owner_view)
+        }
     }
 }
 
 pub(crate) fn clear_active_tooltip_if_not_hoverable(
     active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>,
-    window: &mut Window,
+    owner_view: EntityId,
+    cx: &mut App,
 ) {
     let should_clear = match active_tooltip.borrow().as_ref() {
         None => false,
@@ -4094,7 +4084,7 @@ pub(crate) fn clear_active_tooltip_if_not_hoverable(
     };
     if should_clear {
         active_tooltip.borrow_mut().take();
-        window.refresh();
+        cx.notify(owner_view);
     }
 }
 
@@ -4119,6 +4109,9 @@ pub(crate) fn register_tooltip_mouse_handlers(
     check_is_hovered_during_prepaint: Rc<dyn Fn(&Window) -> bool>,
     window: &mut Window,
 ) {
+    // The view that has the element asks for the tooltip while it is
+    // prepainted, so it is the one to repaint when that changes.
+    let owner_view = window.current_view();
     window.on_mouse_event({
         let active_tooltip = active_tooltip.clone();
         let build_tooltip = build_tooltip.clone();
@@ -4126,6 +4119,8 @@ pub(crate) fn register_tooltip_mouse_handlers(
         move |_: &MouseMoveEvent, phase, window, cx| {
             handle_tooltip_mouse_move(
                 &active_tooltip,
+                tooltip_id,
+                owner_view,
                 &build_tooltip,
                 &check_is_hovered,
                 &check_is_hovered_during_prepaint,
@@ -4138,18 +4133,18 @@ pub(crate) fn register_tooltip_mouse_handlers(
 
     window.on_mouse_event({
         let active_tooltip = active_tooltip.clone();
-        move |_: &MouseDownEvent, _phase, window: &mut Window, _cx| {
+        move |_: &MouseDownEvent, _phase, window: &mut Window, cx| {
             if !tooltip_id.is_some_and(|tooltip_id| tooltip_id.is_hovered(window)) {
-                clear_active_tooltip_if_not_hoverable(&active_tooltip, window);
+                clear_active_tooltip_if_not_hoverable(&active_tooltip, owner_view, cx);
             }
         }
     });
 
     window.on_mouse_event({
         let active_tooltip = active_tooltip.clone();
-        move |_: &ScrollWheelEvent, _phase, window: &mut Window, _cx| {
+        move |_: &ScrollWheelEvent, _phase, window: &mut Window, cx| {
             if !tooltip_id.is_some_and(|tooltip_id| tooltip_id.is_hovered(window)) {
-                clear_active_tooltip_if_not_hoverable(&active_tooltip, window);
+                clear_active_tooltip_if_not_hoverable(&active_tooltip, owner_view, cx);
             }
         }
     });
@@ -4159,12 +4154,13 @@ pub(crate) fn register_tooltip_mouse_handlers(
 ///
 /// The mouse hovering logic also relies on being called from window prepaint in order to handle the
 /// case where the element the tooltip is on is not rendered - in that case its mouse listeners are
-/// also not registered. During window prepaint, the hitbox information is not available, so
-/// `check_is_hovered_during_prepaint` is used which bases the check off of the absolute bounds of
-/// the element.
+/// also not registered. During window prepaint, `Hitbox::is_hovered` still answers for the last
+/// frame, so `check_is_hovered_during_prepaint` asks about the one being built.
 ///
 fn handle_tooltip_mouse_move(
     active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>,
+    tooltip_id: Option<TooltipId>,
+    owner_view: EntityId,
     build_tooltip: &Rc<dyn Fn(&mut Window, &mut App) -> Option<(AnyView, bool)>>,
     check_is_hovered: &Rc<dyn Fn(&Window) -> bool>,
     check_is_hovered_during_prepaint: &Rc<dyn Fn(&Window) -> bool>,
@@ -4178,6 +4174,7 @@ fn handle_tooltip_mouse_move(
         None,
         CancelShow,
         ScheduleShow,
+        UpdateVisible,
     }
 
     let action = match active_tooltip.borrow().as_ref() {
@@ -4197,9 +4194,17 @@ fn handle_tooltip_mouse_move(
                 Action::CancelShow
             }
         }
-        // These are handled in check_visible_and_update.
-        Some(ActiveTooltip::Visible { .. }) | Some(ActiveTooltip::WaitingForHide { .. }) => {
-            Action::None
+        // What to do about these is decided in `check_visible_and_update`, in
+        // the frame asked for here.
+        Some(tooltip @ (ActiveTooltip::Visible { .. } | ActiveTooltip::WaitingForHide { .. })) => {
+            let stays = matches!(tooltip, ActiveTooltip::Visible { .. });
+            let is_hovered = check_is_hovered(window)
+                || tooltip_id.is_some_and(|tooltip_id| tooltip_id.is_hovered(window));
+            if is_hovered != stays && phase.bubble() {
+                Action::UpdateVisible
+            } else {
+                Action::None
+            }
         }
     };
 
@@ -4209,6 +4214,7 @@ fn handle_tooltip_mouse_move(
             // Cancel waiting to show tooltip when it is no longer hovered.
             active_tooltip.borrow_mut().take();
         }
+        Action::UpdateVisible => cx.notify(owner_view),
         Action::ScheduleShow => {
             let delayed_show_task = window.spawn(cx, {
                 let active_tooltip = active_tooltip.clone();
@@ -4219,18 +4225,24 @@ fn handle_tooltip_mouse_move(
                     cx.update(|window, cx| {
                         let new_tooltip =
                             build_tooltip(window, cx).map(|(view, tooltip_is_hoverable)| {
-                                let active_tooltip = active_tooltip.clone();
+                                // Weak: `active_tooltip` holds this closure.
+                                let active_tooltip = Rc::downgrade(&active_tooltip);
                                 ActiveTooltip::Visible {
                                     tooltip: AnyTooltip {
                                         view,
                                         mouse_position: window.mouse_position(),
                                         check_visible_and_update: Rc::new(
                                             move |tooltip_bounds, window, cx| {
+                                                let Some(active_tooltip) = active_tooltip.upgrade()
+                                                else {
+                                                    return false;
+                                                };
                                                 handle_tooltip_check_visible_and_update(
                                                     &active_tooltip,
                                                     tooltip_is_hoverable,
                                                     &check_is_hovered_during_prepaint,
                                                     tooltip_bounds,
+                                                    owner_view,
                                                     window,
                                                     cx,
                                                 )
@@ -4241,7 +4253,7 @@ fn handle_tooltip_mouse_move(
                                 }
                             });
                         *active_tooltip.borrow_mut() = new_tooltip;
-                        window.refresh();
+                        cx.notify(owner_view);
                     })
                     .ok();
                 }
@@ -4263,6 +4275,7 @@ fn handle_tooltip_check_visible_and_update(
     tooltip_is_hoverable: bool,
     check_is_hovered: &Rc<dyn Fn(&Window) -> bool>,
     tooltip_bounds: Bounds<Pixels>,
+    owner_view: EntityId,
     window: &mut Window,
     cx: &mut App,
 ) -> bool {
@@ -4301,7 +4314,7 @@ fn handle_tooltip_check_visible_and_update(
 
     match action {
         Action::None => {}
-        Action::Hide => clear_active_tooltip(active_tooltip, window),
+        Action::Hide => clear_active_tooltip(active_tooltip, owner_view, cx),
         Action::ScheduleHide(tooltip) => {
             let delayed_hide_task = window.spawn(cx, {
                 let active_tooltip = active_tooltip.clone();
@@ -4310,7 +4323,7 @@ fn handle_tooltip_check_visible_and_update(
                         .timer(HOVERABLE_TOOLTIP_HIDE_DELAY)
                         .await;
                     if active_tooltip.borrow_mut().take().is_some() {
-                        cx.update(|window, _cx| window.refresh()).ok();
+                        cx.update(|_, cx| cx.notify(owner_view)).ok();
                     }
                 }
             });
@@ -4365,6 +4378,14 @@ pub struct Stateful<E> {
     pub(crate) element: E,
 }
 
+impl Stateful<Div> {
+    /// Preserve the label on the wrapped div.
+    pub fn aria_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.element = self.element.aria_label(label);
+        self
+    }
+}
+
 impl<E> Styled for Stateful<E>
 where
     E: Styled,
@@ -4396,6 +4417,14 @@ where
 {
     type RequestLayoutState = E::RequestLayoutState;
     type PrepaintState = E::PrepaintState;
+
+    fn a11y_role(&self) -> Option<crate::Role> {
+        self.element.a11y_role()
+    }
+
+    fn write_a11y_info(&self, node: &mut crate::accesskit::Node) {
+        self.element.write_a11y_info(node);
+    }
 
     fn id(&self) -> Option<ElementId> {
         self.element.id()
@@ -4718,5 +4747,144 @@ impl ScrollHandle {
     /// Get the count of children for scrollable item.
     pub fn children_count(&self) -> usize {
         self.0.borrow().child_bounds.len()
+    }
+}
+
+#[cfg(test)]
+mod tooltip_tests {
+    use super::*;
+    use crate::{
+        AppContext as _, Context, Modifiers, Render, TestAppContext, VisualTestContext, div,
+        util::FluentBuilder as _,
+    };
+    use std::cell::Cell;
+
+    struct Tooltip;
+
+    impl Render for Tooltip {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size(px(20.))
+        }
+    }
+
+    /// A panel with one element that has a tooltip, at (50, 50).
+    #[derive(Default)]
+    struct Panel {
+        layer: bool,
+        background: bool,
+        covered: bool,
+    }
+
+    impl Render for Panel {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let panel = div()
+                .id("panel")
+                .absolute()
+                .left(px(50.))
+                .top(px(50.))
+                .size(px(200.))
+                .when(self.background, |panel| panel.bg(crate::white()))
+                .when(self.layer, |panel| panel.layer())
+                .child(
+                    div()
+                        .id("target")
+                        .size(px(40.))
+                        .tooltip(|_, cx| cx.new(|_| Tooltip).into()),
+                );
+            div().size_full().child(panel).when(self.covered, |root| {
+                root.child(div().absolute().size_full().occlude())
+            })
+        }
+    }
+
+    fn hover_target(cx: &mut VisualTestContext) -> bool {
+        cx.simulate_mouse_move(point(px(60.), px(60.)), None, Modifiers::default());
+        cx.executor().advance_clock(TOOLTIP_SHOW_DELAY);
+        cx.run_until_parked();
+        tooltip_shown(cx)
+    }
+
+    fn tooltip_shown(cx: &mut VisualTestContext) -> bool {
+        cx.update(|window, _| window.tooltip_bounds.is_some())
+    }
+
+    #[gpui::test]
+    fn a_tooltip_shows_whatever_is_painted_under_its_element(cx: &mut TestAppContext) {
+        for (layer, background) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (_, cx) = cx.add_window_view(|_, _| Panel {
+                layer,
+                background,
+                covered: false,
+            });
+            assert!(
+                hover_target(cx),
+                "no tooltip with layer: {layer}, background: {background}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn a_tooltip_goes_away_when_something_covers_its_element(cx: &mut TestAppContext) {
+        let (panel, cx) = cx.add_window_view(|_, _| Panel::default());
+        assert!(hover_target(cx));
+
+        panel.update(cx, |panel, cx| {
+            panel.covered = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(!tooltip_shown(cx));
+    }
+
+    #[gpui::test]
+    fn a_tooltip_goes_away_when_the_mouse_leaves_its_element(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| Panel::default());
+        assert!(hover_target(cx));
+
+        cx.simulate_mouse_move(point(px(300.), px(300.)), None, Modifiers::default());
+        cx.run_until_parked();
+        assert!(!tooltip_shown(cx));
+    }
+
+    #[gpui::test]
+    fn a_tooltip_repaints_only_the_view_that_has_it(cx: &mut TestAppContext) {
+        struct Sibling(Rc<Cell<usize>>);
+
+        impl Render for Sibling {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.set(self.0.get() + 1);
+                div()
+            }
+        }
+
+        struct Root {
+            panel: Entity<Panel>,
+            sibling: Entity<Sibling>,
+        }
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let whole = StyleRefinement::default().absolute().size_full();
+                div()
+                    .size_full()
+                    .child(AnyView::from(self.sibling.clone()).cached(whole.clone()))
+                    .child(AnyView::from(self.panel.clone()).cached(whole))
+            }
+        }
+
+        let renders = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view({
+            let renders = renders.clone();
+            move |_, cx| Root {
+                panel: cx.new(|_| Panel::default()),
+                sibling: cx.new(|_| Sibling(renders)),
+            }
+        });
+        let before = renders.get();
+        assert!(hover_target(cx));
+        cx.simulate_mouse_move(point(px(300.), px(300.)), None, Modifiers::default());
+        cx.run_until_parked();
+        assert!(!tooltip_shown(cx));
+        assert_eq!(renders.get(), before);
     }
 }

@@ -46,6 +46,22 @@ pub(crate) const SUBPIXEL_VARIANTS_X: u8 = 4;
 
 pub(crate) const SUBPIXEL_VARIANTS_Y: u8 = 1;
 
+/// How many horizontal positions within a device pixel a glyph is drawn at.
+pub const GLYPH_SUBPIXEL_STEPS: u8 = SUBPIXEL_VARIANTS_X;
+
+/// One glyph's coverage mask, one byte per pixel, rows top to bottom.
+pub struct GlyphCoverage {
+    /// From the pen position (rounded down to a device pixel) to the mask's
+    /// top left.
+    pub offset: Point<DevicePixels>,
+    pub size: Size<DevicePixels>,
+    pub alpha: Vec<u8>,
+}
+
+/// The WGSL the window corrects glyph coverage with:
+/// `apply_contrast_and_gamma_correction(sample, color, contrast, ratios)`.
+pub const TEXT_COVERAGE_WGSL: &str = include_str!("platform/cross/shaders/text_correction.wgsl");
+
 /// The GPUI text rendering sub system.
 pub struct TextSystem {
     platform_text_system: Arc<dyn PlatformTextSystem>,
@@ -93,14 +109,9 @@ impl TextSystem {
         }
     }
 
-    /// Get a list of all available font names from the operating system.
+    /// List the font families available to the text system on this platform.
     pub fn all_font_names(&self) -> Vec<String> {
         let mut names = self.platform_text_system.all_font_names();
-        names.extend(
-            self.fallback_font_stack
-                .iter()
-                .map(|font| font.family.to_string()),
-        );
         names.push(".SystemUIFont".to_string());
         names.sort();
         names.dedup();
@@ -109,7 +120,9 @@ impl TextSystem {
 
     /// Add a font's data to the text system.
     pub fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
-        self.platform_text_system.add_fonts(fonts)
+        self.platform_text_system.add_fonts(fonts)?;
+        self.font_ids_by_font.write().clear();
+        Ok(())
     }
 
     /// Get the FontId for the configure font family and style.
@@ -158,8 +171,19 @@ impl TextSystem {
         if let Ok(font_id) = self.font_id(font) {
             return font_id;
         }
+        if let Some(fallbacks) = &font.fallbacks {
+            for family in fallbacks.fallback_list() {
+                let mut fallback = font.clone();
+                fallback.family = family.clone().into();
+                if let Ok(font_id) = self.font_id(&fallback) {
+                    return font_id;
+                }
+            }
+        }
         for fallback in &self.fallback_font_stack {
-            if let Ok(font_id) = self.font_id(fallback) {
+            let mut fallback_font = font.clone();
+            fallback_font.family = fallback.family.clone();
+            if let Ok(font_id) = self.font_id(&fallback_font) {
                 return font_id;
             }
         }
@@ -344,6 +368,42 @@ impl TextSystem {
         let raster_bounds = self.raster_bounds(params)?;
         self.platform_text_system
             .rasterize_glyph(params, raster_bounds)
+    }
+
+    /// The coverage mask of one glyph exactly as the window draws it, for
+    /// code that draws UI text into its own surface. `subpixel_x` is the
+    /// pen's position within its device pixel, in steps of
+    /// `1 / GLYPH_SUBPIXEL_STEPS`. `None` for a glyph with nothing to draw
+    /// (a space).
+    pub fn glyph_coverage(
+        &self,
+        font_id: FontId,
+        glyph_id: GlyphId,
+        font_size: Pixels,
+        scale_factor: f32,
+        subpixel_x: u8,
+    ) -> Result<Option<GlyphCoverage>> {
+        let params = RenderGlyphParams {
+            font_id,
+            glyph_id,
+            font_size,
+            subpixel_variant: Point {
+                x: subpixel_x.min(SUBPIXEL_VARIANTS_X - 1),
+                y: 0,
+            },
+            scale_factor,
+            is_emoji: false,
+        };
+        let bounds = self.raster_bounds(&params)?;
+        if bounds.size.width.0 == 0 || bounds.size.height.0 == 0 {
+            return Ok(None);
+        }
+        let (size, alpha) = self.rasterize_glyph(&params)?;
+        Ok(Some(GlyphCoverage {
+            offset: bounds.origin,
+            size,
+            alpha,
+        }))
     }
 
     /// Bytes held by this (process-wide, shared across every window)

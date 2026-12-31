@@ -1,8 +1,8 @@
 use crate::{
     AnyWindowHandle, BackgroundExecutor, ClipboardItem, CursorStyle, DummyKeyboardMapper,
-    ForegroundExecutor, Keymap, NoopTextSystem, Platform, PlatformDisplay, PlatformKeyboardLayout,
-    PlatformKeyboardMapper, PlatformTextSystem, PromptButton, Task, TestDisplay, TestWindow,
-    WindowAppearance, WindowParams,
+    ForegroundExecutor, Keymap, NoopTextSystem, PathPromptOptions, Platform, PlatformDisplay,
+    PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem, PromptButton, Task,
+    TestDisplay, TestWindow, WindowAppearance, WindowParams,
 };
 use anyhow::Result;
 use collections::VecDeque;
@@ -42,12 +42,21 @@ struct TestPrompt {
 pub(crate) struct TestPrompts {
     multiple_choice: VecDeque<TestPrompt>,
     new_path: VecDeque<(PathBuf, oneshot::Sender<Result<Option<PathBuf>>>)>,
+    paths: VecDeque<(PathPromptOptions, oneshot::Sender<Result<Option<Vec<PathBuf>>>>)>,
 }
 
 impl TestPlatform {
     pub fn new(executor: BackgroundExecutor, foreground_executor: ForegroundExecutor) -> Rc<Self> {
-        let text_system = Arc::new(NoopTextSystem);
+        Self::with_text_system(executor, foreground_executor, Arc::new(NoopTextSystem))
+    }
 
+    /// A test platform that shapes and rasterizes real glyphs, for tests that
+    /// render through the GPU renderer (see `crate::headless`).
+    pub fn with_text_system(
+        executor: BackgroundExecutor,
+        foreground_executor: ForegroundExecutor,
+        text_system: Arc<dyn PlatformTextSystem>,
+    ) -> Rc<Self> {
         Rc::new_cyclic(|weak| TestPlatform {
             background_executor: executor,
             foreground_executor,
@@ -75,6 +84,31 @@ impl TestPlatform {
             .expect("no pending new path prompt");
         self.background_executor().set_waiting_hint(None);
         tx.send(Ok(select_path(&path))).ok();
+    }
+
+    #[track_caller]
+    pub(crate) fn simulate_path_prompt_response(
+        &self,
+        select_paths: impl FnOnce(&PathPromptOptions) -> Option<Vec<PathBuf>>,
+    ) {
+        let (options, tx) = self
+            .prompts
+            .borrow_mut()
+            .paths
+            .pop_front()
+            .expect("no pending path selection prompt");
+        self.background_executor().set_waiting_hint(None);
+        let selection = select_paths(&options);
+        if let Some(paths) = &selection {
+            assert!(
+                options.multiple || paths.len() <= 1,
+                "selected {} paths for a prompt that does not allow multiple selection",
+                paths.len(),
+            );
+        }
+        if tx.send(Ok(selection)).is_err() {
+            log::debug!("path selection receiver was dropped before the simulated response");
+        }
     }
 
     #[track_caller]
@@ -154,6 +188,10 @@ impl TestPlatform {
 
     pub(crate) fn did_prompt_for_new_path(&self) -> bool {
         !self.prompts.borrow().new_path.is_empty()
+    }
+
+    pub(crate) fn did_prompt_for_paths(&self) -> bool {
+        !self.prompts.borrow().paths.is_empty()
     }
 }
 
@@ -251,9 +289,13 @@ impl Platform for TestPlatform {
 
     fn prompt_for_paths(
         &self,
-        _options: crate::PathPromptOptions,
-    ) -> oneshot::Receiver<Result<Option<Vec<std::path::PathBuf>>>> {
-        unimplemented!()
+        options: PathPromptOptions,
+    ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
+        let (tx, rx) = oneshot::channel();
+        self.background_executor()
+            .set_waiting_hint(Some(format!("PROMPT FOR PATHS: {options:?}")));
+        self.prompts.borrow_mut().paths.push_back((options, tx));
+        rx
     }
 
     fn prompt_for_new_path(
@@ -320,8 +362,13 @@ impl Platform for TestPlatform {
         *self.current_clipboard_item.lock() = Some(item);
     }
 
-    fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        self.current_clipboard_item.lock().clone()
+    fn read_from_clipboard(&self, formats: &[crate::ClipboardFormat]) -> Option<ClipboardItem> {
+        let mut item = self.current_clipboard_item.lock().clone()?;
+        item.entries.retain(|entry| match entry {
+            crate::ClipboardEntry::Custom { format, .. } => formats.contains(format),
+            _ => true,
+        });
+        (!item.entries.is_empty()).then_some(item)
     }
 
     fn write_credentials(&self, _url: &str, _username: &str, _password: &[u8]) -> Task<Result<()>> {

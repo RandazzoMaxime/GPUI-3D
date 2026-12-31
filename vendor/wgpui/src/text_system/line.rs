@@ -60,14 +60,10 @@ impl ShapedLine {
     }
 
     /// Paint the line of text to the window.
-    // Compat (voir src/compat.rs) : le fork gpui perdu prenait
-    // `align` et `align_width`, comme le gpui de Zed récent.
     pub fn paint(
         &self,
         origin: Point<Pixels>,
         line_height: Pixels,
-        align: TextAlign,
-        align_width: Option<Pixels>,
         window: &mut Window,
         cx: &mut App,
     ) -> Result<()> {
@@ -75,8 +71,8 @@ impl ShapedLine {
             origin,
             &self.layout,
             line_height,
-            align,
-            align_width,
+            TextAlign::default(),
+            None,
             &self.decoration_runs,
             &[],
             window,
@@ -91,8 +87,6 @@ impl ShapedLine {
         &self,
         origin: Point<Pixels>,
         line_height: Pixels,
-        align: TextAlign,
-        align_width: Option<Pixels>,
         window: &mut Window,
         cx: &mut App,
     ) -> Result<()> {
@@ -100,8 +94,8 @@ impl ShapedLine {
             origin,
             &self.layout,
             line_height,
-            align,
-            align_width,
+            TextAlign::default(),
+            None,
             &self.decoration_runs,
             &[],
             window,

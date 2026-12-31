@@ -7,22 +7,57 @@ use parking_lot::Mutex;
 use crate::{
     AtlasKey, AtlasTextureId, AtlasTextureKind, AtlasTile, Bounds, DevicePixels, PlatformAtlas,
     Point, Size,
-    platform::{AtlasTextureList, cross::hal::{Gpu, TextureUsage}},
+    platform::{AtlasTextureList, cross::render_context::WgpuContext},
 };
 
-pub(crate) struct Atlas<G: Gpu>(Mutex<AtlasState<G>>);
+pub(crate) struct WgpuAtlas(Mutex<WgpuAtlasState>);
 
-#[cfg(feature = "wgpu")]
-pub(crate) type WgpuAtlas = Atlas<super::hal::wgpu::WgpuGpu>;
-
-impl<G: Gpu> Atlas<G> {
-    pub(crate) fn new(gpu: Arc<G>) -> Self {
-        Atlas(Mutex::new(AtlasState {
-            gpu,
-            storage: AtlasStorage::default(),
+impl WgpuAtlas {
+    pub(crate) fn new(context: Arc<WgpuContext>) -> Self {
+        WgpuAtlas(Mutex::new(WgpuAtlasState {
+            atlas_target: None,
+            atlas_target_view: None,
+            context,
+            storage: WgpuAtlasStorage::default(),
             tiles_by_key: FxHashMap::default(),
+            
+            uploads: Vec::new(),
             destroyed_pages: Vec::new(),
+            retired: Vec::new(),
         }))
+    }
+
+    /// Start over on `context`'s device after the old one was lost: every
+    /// page is gone, so every tile is forgotten and rasterized again on first
+    /// use. The pages are reported destroyed (see
+    /// [`Self::drain_destroyed_pages`]) so retained sprites on them are drawn
+    /// again rather than sampled from a new page that reuses their id. The
+    /// atlas keeps its identity: views and the text system hold it.
+    pub(crate) fn reset(&self, context: Arc<WgpuContext>) {
+        let mut state = self.0.lock();
+        let storage = std::mem::take(&mut state.storage);
+        for list in [storage.monochrome_textures, storage.polychrome_textures] {
+            let pages = list.textures.into_iter().flatten();
+            state
+                .destroyed_pages
+                .extend(pages.map(|texture| texture.id));
+        }
+        state.tiles_by_key.clear();
+        state.uploads.clear();
+        state.retired.clear();
+        state.atlas_target = None;
+        state.atlas_target_view = None;
+        state.context = context;
+    }
+
+    /// The context the atlas makes its pages on.
+    #[cfg(test)]
+    pub(crate) fn context(&self) -> Arc<WgpuContext> {
+        self.0.lock().context.clone()
+    }
+
+    pub fn before_frame(&self, encoder: &mut wgpu::CommandEncoder) {
+        self.0.lock().flush(encoder);
     }
 
     /// Drain every page whose contents changed under existing tile handles:
@@ -36,18 +71,31 @@ impl<G: Gpu> Atlas<G> {
         std::mem::take(&mut self.0.lock().destroyed_pages)
     }
 
-    pub(crate) fn get_texture_info(&self, texture_id: AtlasTextureId) -> TextureInfo<G> {
+    /// The page's view, or `None` once the page has been destroyed. Retained
+    /// content (slab spans, replayed layers and cached views) can still name a
+    /// destroyed page for the frame in which the renderer discovers it, so
+    /// draw paths must skip rather than index.
+    pub(crate) fn try_texture_info(&self, texture_id: AtlasTextureId) -> Option<WgpuTextureInfo> {
+        let state = self.0.lock();
+        let textures = match texture_id.kind {
+            crate::AtlasTextureKind::Monochrome => &state.storage.monochrome_textures,
+            crate::AtlasTextureKind::Polychrome => &state.storage.polychrome_textures,
+        };
+        let texture = textures.textures.get(texture_id.index as usize)?.as_ref()?;
+        Some(WgpuTextureInfo {
+            raw_view: texture.raw_view.clone(),
+        })
+    }
+
+    pub(crate) fn get_texture_info(&self, texture_id: AtlasTextureId) -> WgpuTextureInfo {
         let state = self.0.lock();
         let texture = &state.storage[texture_id];
 
-        TextureInfo {
+        WgpuTextureInfo {
             raw_view: texture.raw_view.clone(),
         }
     }
-}
 
-#[cfg(feature = "flamegraph")]
-impl WgpuAtlas {
     /// Sum of every live atlas texture's backing memory, monochrome and
     /// polychrome combined (Phase 3 of the profiling epic, issue #59).
     #[cfg(feature = "flamegraph")]
@@ -99,7 +147,7 @@ pub(crate) struct WgpuAtlasTextureSnapshot {
 }
 
 #[cfg(feature = "flamegraph")]
-fn atlas_texture_list_memory_usage(textures: &AtlasTextureList<AtlasTexture<super::hal::wgpu::WgpuGpu>>) -> u64 {
+fn atlas_texture_list_memory_usage(textures: &AtlasTextureList<WgpuAtlasTexture>) -> u64 {
     textures
         .textures
         .iter()
@@ -108,7 +156,7 @@ fn atlas_texture_list_memory_usage(textures: &AtlasTextureList<AtlasTexture<supe
         .sum()
 }
 
-impl<G: Gpu> PlatformAtlas for Atlas<G> {
+impl PlatformAtlas for WgpuAtlas {
     fn get_or_insert_with<'a>(
         &self,
         key: &AtlasKey,
@@ -116,34 +164,45 @@ impl<G: Gpu> PlatformAtlas for Atlas<G> {
             Option<(Size<DevicePixels>, std::borrow::Cow<'a, [u8]>)>,
         >,
     ) -> anyhow::Result<Option<AtlasTile>> {
-        let mut atlas = self.0.lock();
-
-        match atlas.tiles_by_key.get(key) {
-            Some(tile) => {
+        {
+            let atlas = self.0.lock();
+            if let Some(tile) = atlas.tiles_by_key.get(key) {
                 #[cfg(feature = "flamegraph")]
                 crate::record_atlas_cache_hit();
-                Ok(Some(tile.clone()))
+                return Ok(Some(tile.clone()));
             }
-            None => Ok({
-                profiling::scope!("new tile");
-                #[cfg(feature = "flamegraph")]
-                crate::record_atlas_cache_miss();
-
-                match build()? {
-                    Some((size, bytes)) => {
-                        let tile = atlas.allocate(size, key.texture_kind())?;
-                        #[cfg(feature = "flamegraph")]
-                        crate::record_atlas_tile_allocated();
-
-                        atlas.upload_texture(tile.texture_id, tile.bounds, &bytes);
-                        atlas.tiles_by_key.insert(key.clone(), tile.clone());
-
-                        Some(tile)
-                    }
-                    None => None,
-                }
-            }),
         }
+
+        wgpui_scope!("new tile");
+        #[cfg(feature = "flamegraph")]
+        crate::record_atlas_cache_miss();
+        // Rasterize without the lock: a glyph or image can take a while, and
+        // the renderer looks pages up under the same lock.
+        let Some((size, bytes)) = build()? else {
+            return Ok(None);
+        };
+
+        let mut atlas = self.0.lock();
+        let max_side = atlas.context.device.limits().max_texture_dimension_2d;
+        let (size, bytes) = if size.width.0.max(size.height.0) as u32 > max_side {
+            drop(atlas);
+            let shrunk = shrink_to_fit(size, &bytes, key.texture_kind(), max_side)?;
+            atlas = self.0.lock();
+            shrunk
+        } else {
+            (size, bytes)
+        };
+        // Someone else may have made the tile meanwhile; theirs stands.
+        if let Some(tile) = atlas.tiles_by_key.get(key) {
+            return Ok(Some(tile.clone()));
+        }
+        let tile = atlas.allocate(size, key.texture_kind())?;
+        #[cfg(feature = "flamegraph")]
+        crate::record_atlas_tile_allocated();
+
+        atlas.upload_texture(tile.texture_id, tile.bounds, &bytes);
+        atlas.tiles_by_key.insert(key.clone(), tile.clone());
+        Ok(Some(tile))
     }
 
     fn remove(&self, key: &AtlasKey) {
@@ -155,41 +214,157 @@ impl<G: Gpu> PlatformAtlas for Atlas<G> {
         #[cfg(feature = "flamegraph")]
         crate::record_atlas_tile_evicted();
 
-        // Both eviction shapes invalidate slab residency: a destroyed page
-        // takes every tile with it, and a tile freed from a live page leaves
-        // its region reusable by the next allocation.
-        atlas.destroyed_pages.push(id);
-
-        let Some(texture_slot) = atlas.storage[id.kind].textures.get_mut(id.index as usize) else {
+        let Some(Some(texture)) = atlas.storage[id.kind].textures.get_mut(id.index as usize)
+        else {
             return;
         };
-
-        if let Some(mut texture) = texture_slot.take() {
-            texture.decrement_ref_count();
-
-            if texture.is_unreferenced() {
-                atlas.storage[id.kind]
-                    .free_list
-                    .push(texture.id.index as usize);
-
-                // Eagerly destroy to free GPU memory immediately.
+        texture.decrement_ref_count();
+        if texture.is_unreferenced() && texture.retired_at.is_none() {
+            // A tile removed from a live page is never handed out again (its
+            // region is not returned to the allocator) and the texture is
+            // unchanged, so every other layer on the page still draws
+            // correctly; nothing is reported for it. Reporting that case
+            // poisoned every retained layer sharing the page -- any panel
+            // with an icon or image went blank until it happened to
+            // re-render, whenever some other view dropped an image.
+            //
+            // An emptied page is retired, not destroyed: a frame built before
+            // now may still be drawn and sample it. It takes no new tiles and
+            // keeps its index until [`WgpuAtlas::reclaim`] is called with a
+            // frame built after this.
+            //
+            // `WGPUI_ATLAS_RETIRE=0`: destroyed at once, as before retirement
+            // (frames already built then skip its sprites and re-record).
+            let epoch = if retire_pages() {
+                crate::shared_runtime::upcoming_surface_id()
             } else {
-                *texture_slot = Some(texture);
+                0
+            };
+            texture.retired_at = Some(epoch);
+            atlas.retired.push((epoch, id));
+            if epoch == 0 {
+                drop(atlas);
+                self.reclaim(0);
             }
         }
     }
 }
 
-struct AtlasState<G: Gpu> {
-    gpu: Arc<G>,
-    storage: AtlasStorage<G>,
+/// `bytes` scaled down, keeping its proportions, so that neither side is longer
+/// than `max_side`: a tile is stretched over the bounds it is painted in, so an
+/// image larger than any texture still shows, with less detail.
+fn shrink_to_fit(
+    size: Size<DevicePixels>,
+    bytes: &[u8],
+    texture_kind: AtlasTextureKind,
+    max_side: u32,
+) -> anyhow::Result<(Size<DevicePixels>, std::borrow::Cow<'static, [u8]>)> {
+    fn shrink<P: image::Pixel<Subpixel = u8> + 'static>(
+        width: u32,
+        height: u32,
+        bytes: &[u8],
+        new_width: u32,
+        new_height: u32,
+    ) -> Option<Vec<u8>> {
+        let image = image::ImageBuffer::<P, &[u8]>::from_raw(width, height, bytes)?;
+        let filter = image::imageops::FilterType::Triangle;
+        Some(image::imageops::resize(&image, new_width, new_height, filter).into_raw())
+    }
+
+    let (width, height) = (size.width.0 as u32, size.height.0 as u32);
+    let scale = max_side as f64 / width.max(height) as f64;
+    let shrink_side = |side: u32| ((side as f64 * scale) as u32).clamp(1, max_side);
+    let (new_width, new_height) = (shrink_side(width), shrink_side(height));
+    log::warn!(
+        "a {width}x{height} image is larger than a texture can be; drawn at {new_width}x{new_height}"
+    );
+    let pixels = match texture_kind {
+        AtlasTextureKind::Monochrome => {
+            shrink::<image::Luma<u8>>(width, height, bytes, new_width, new_height)
+        }
+        AtlasTextureKind::Polychrome => {
+            shrink::<image::Rgba<u8>>(width, height, bytes, new_width, new_height)
+        }
+    }
+    .ok_or_else(|| anyhow::anyhow!("{} bytes are too few for {width}x{height}", bytes.len()))?;
+    Ok((
+        Size {
+            width: DevicePixels(new_width as i32),
+            height: DevicePixels(new_height as i32),
+        },
+        pixels.into(),
+    ))
+}
+
+/// Whether emptied pages wait for [`WgpuAtlas::reclaim`] (the default) or are
+/// destroyed at once (`WGPUI_ATLAS_RETIRE=0`).
+fn retire_pages() -> bool {
+    static RETIRE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var("WGPUI_ATLAS_RETIRE").map_or(true, |value| value != "0")
+    });
+    *RETIRE
+}
+
+impl WgpuAtlas {
+    /// Every frame from `epoch` on was built after the pages retired before
+    /// it: destroy those pages now, free their indices, and report them
+    /// destroyed so retained content that still names them is recorded
+    /// again (see [`Self::drain_destroyed_pages`]). Called when a frame of
+    /// that epoch is adopted for drawing, before it is drawn; no older frame
+    /// is drawn after that.
+    pub(crate) fn reclaim(&self, epoch: u64) {
+        let mut guard = self.0.lock();
+        let atlas = &mut *guard;
+        if atlas.retired.is_empty() {
+            return;
+        }
+        let mut index = 0;
+        while index < atlas.retired.len() {
+            let (retired_at, id) = atlas.retired[index];
+            if retired_at > epoch {
+                index += 1;
+                continue;
+            }
+            atlas.retired.swap_remove(index);
+            let list = &mut atlas.storage[id.kind];
+            let Some(slot) = list.textures.get_mut(id.index as usize) else {
+                continue;
+            };
+            // Only a destroyed page invalidates slab residency: its index is
+            // recycled for a new texture, so retained sprites pointing at it
+            // would sample unrelated content.
+            if let Some(texture) = slot.take() {
+                list.free_list.push(id.index as usize);
+                atlas.destroyed_pages.push(id);
+                // Dropped now: wgpu keeps it alive for work already submitted.
+                texture.destroy(&atlas.context);
+            }
+        }
+    }
+
+    /// Pages emptied but not reclaimed yet, with the epoch they retired at.
+    #[cfg(test)]
+    pub(crate) fn retired_pages(&self) -> Vec<(u64, AtlasTextureId)> {
+        self.0.lock().retired.clone()
+    }
+}
+
+struct WgpuAtlasState {
+    atlas_target: Option<wgpu::Texture>,
+    atlas_target_view: Option<wgpu::TextureView>,
+    context: Arc<WgpuContext>,
+    storage: WgpuAtlasStorage,
     tiles_by_key: FxHashMap<AtlasKey, AtlasTile>,
+    uploads: Vec<PendingUpload>,
     /// Evictions not yet reported to the slab registry: destroyed pages and
     /// tiles freed from live pages, deduplicated at drain time.
     destroyed_pages: Vec<crate::AtlasTextureId>,
+    /// Emptied pages a frame built before them may still sample, with the
+    /// epoch they retired at; see [`WgpuAtlas::reclaim`].
+    retired: Vec<(u64, crate::AtlasTextureId)>,
 }
 
-impl<G: Gpu> AtlasState<G> {
+impl WgpuAtlasState {
     fn allocate(
         &mut self,
         size: Size<DevicePixels>,
@@ -212,8 +387,8 @@ impl<G: Gpu> AtlasState<G> {
         texture.allocate(size).ok_or_else(|| {
             anyhow::anyhow!(
                 "newly created atlas texture of size {}x{} could not satisfy allocation of size {}x{}",
-                G::texture_size(&texture.raw).0,
-                G::texture_size(&texture.raw).1,
+                texture.raw.width(),
+                texture.raw.height(),
                 size.width.0,
                 size.height.0,
             )
@@ -224,7 +399,7 @@ impl<G: Gpu> AtlasState<G> {
         &mut self,
         min_size: Size<DevicePixels>,
         texture_kind: AtlasTextureKind,
-    ) -> &mut AtlasTexture<G> {
+    ) -> &mut WgpuAtlasTexture {
         const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
             width: DevicePixels(1024),
             height: DevicePixels(1024),
@@ -232,24 +407,58 @@ impl<G: Gpu> AtlasState<G> {
 
         let size = min_size.max(&DEFAULT_ATLAS_SIZE);
 
-        let format = match texture_kind {
-            AtlasTextureKind::Monochrome => G::ATLAS_MONOCHROME,
-            AtlasTextureKind::Polychrome => G::ATLAS_POLYCHROME,
+        let (format, usage) = match texture_kind {
+            AtlasTextureKind::Monochrome => (
+                wgpu::TextureFormat::R8Unorm,
+                wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+            ),
+            AtlasTextureKind::Polychrome => (
+                wgpu::TextureFormat::Rgba8Unorm,
+                wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+            ),
         };
-        let texture_raw = self.gpu.create_texture(
-            "Atlas Texture",
-            size.width.0 as u32,
-            size.height.0 as u32,
-            format,
-            TextureUsage::COPY_SRC | TextureUsage::COPY_DST | TextureUsage::SAMPLED,
-        );
-        let texture_raw_view = G::create_view(&texture_raw);
+
+        let texture_raw = self
+            .context
+            .device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("Atlas Texture"),
+                size: wgpu::Extent3d {
+                    width: size.width.0 as u32,
+                    height: size.height.0 as u32,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+
+        let texture_raw_view = texture_raw.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("Atlas Texture Raw"),
+            format: Some(format),
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            usage: Some(texture_raw.usage()),
+            aspect: wgpu::TextureAspect::All,
+            base_mip_level: 0,
+            mip_level_count: None,
+            base_array_layer: 0,
+            array_layer_count: None,
+            swizzle: wgpu::TextureComponentSwizzle::default(),
+        });
 
         let texture_list = &mut self.storage[texture_kind];
 
         let index = texture_list.free_list.pop();
 
-        let atlas_texture = AtlasTexture {
+        let atlas_texture = WgpuAtlasTexture {
             id: AtlasTextureId {
                 kind: texture_kind,
                 index: index.unwrap_or(texture_list.textures.len()) as u32,
@@ -259,6 +468,7 @@ impl<G: Gpu> AtlasState<G> {
             raw_view: texture_raw_view,
             format,
             live_atlas_keys: 0,
+            retired_at: None,
         };
 
         // If we popped a free slot from the free list, place the texture there;
@@ -287,27 +497,106 @@ impl<G: Gpu> AtlasState<G> {
         bytes: &[u8],
     ) {
         let texture = &self.storage[texture_id];
-        self.gpu.write_texture(
-            &texture.raw,
-            (bounds.origin.x.into(), bounds.origin.y.into()),
-            (bounds.size.width.into(), bounds.size.height.into()),
-            G::bytes_per_pixel(texture.format),
-            bytes,
-        );
+        let bytes_per_pixel = texture.bytes_per_pixel();
+        let unpadded_bytes_per_row = bounds.size.width.to_bytes(bytes_per_pixel) as usize;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+        let padded_bytes_per_row = (unpadded_bytes_per_row + align - 1) / align * align;
+        let height = bounds.size.height.0 as usize;
+
+        let padded_data = if padded_bytes_per_row != unpadded_bytes_per_row {
+            let mut padded = vec![0u8; padded_bytes_per_row * height];
+            for row in 0..height {
+                let src_start = row * unpadded_bytes_per_row;
+                let dst_start = row * padded_bytes_per_row;
+                padded[dst_start..dst_start + unpadded_bytes_per_row]
+                    .copy_from_slice(&bytes[src_start..src_start + unpadded_bytes_per_row]);
+            }
+            Some(padded)
+        } else {
+            None
+        };
+
+        let contents = padded_data.as_deref().unwrap_or(bytes);
+
+        // Work around driver issues by using queue.write_texture directly
+        // instead of staging through a buffer (see helio/ship_flight repro).
+        let texture = &self.storage[texture_id];
+
+        self.context.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture.raw,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: bounds.origin.x.into(),
+                    y: bounds.origin.y.into(),
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            contents,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_bytes_per_row as u32),
+                rows_per_image: None,
+            },
+            wgpu::Extent3d {
+                width: bounds.size.width.into(),
+                height: bounds.size.height.into(),
+                depth_or_array_layers: 1,
+            },
+        )
+    }
+
+    fn flush(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        for upload in self.uploads.drain(..) {
+            let texture = &self.storage[upload.texture_id];
+
+            encoder.copy_buffer_to_texture(
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &upload.buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: upload.offset,
+                        bytes_per_row: Some(upload.padded_bytes_per_row),
+                        rows_per_image: None,
+                    },
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture.raw,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: upload.bounds.origin.x.into(),
+                        y: upload.bounds.origin.y.into(),
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: upload.bounds.size.width.into(),
+                    height: upload.bounds.size.height.into(),
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
     }
 }
 
-pub(crate) struct AtlasTexture<G: Gpu> {
+pub(crate) struct WgpuAtlasTexture {
     id: AtlasTextureId,
     allocator: BucketedAtlasAllocator,
-    raw: G::Texture,
-    raw_view: G::TextureView,
-    format: G::Format,
+    raw: wgpu::Texture,
+    raw_view: wgpu::TextureView,
+    format: wgpu::TextureFormat,
     live_atlas_keys: u32,
+    /// Set when the page emptied: it takes no new tiles and waits for
+    /// [`WgpuAtlas::reclaim`].
+    retired_at: Option<u64>,
 }
 
-impl<G: Gpu> AtlasTexture<G> {
+impl WgpuAtlasTexture {
     fn allocate(&mut self, size: Size<DevicePixels>) -> Option<AtlasTile> {
+        if self.retired_at.is_some() {
+            return None;
+        }
         let allocation = self.allocator.allocate(size.into())?;
 
         let tile = AtlasTile {
@@ -325,6 +614,12 @@ impl<G: Gpu> AtlasTexture<G> {
         Some(tile)
     }
 
+    fn bytes_per_pixel(&self) -> u8 {
+        self.format
+            .block_copy_size(None)
+            .expect("atlas texture format should have a known block copy size") as u8
+    }
+
     fn decrement_ref_count(&mut self) {
         self.live_atlas_keys = self.live_atlas_keys.saturating_sub(1);
     }
@@ -332,10 +627,15 @@ impl<G: Gpu> AtlasTexture<G> {
     fn is_unreferenced(&self) -> bool {
         self.live_atlas_keys == 0
     }
+
+    fn destroy(self, _context: &WgpuContext) {
+        // NOTE(mdeand): In wgpu, textures are automatically cleaned up when dropped.
+        // NOTE(mdeand): If there were any additional resources to free, they would be handled here.
+    }
 }
 
-impl<G: Gpu> std::ops::Index<AtlasTextureKind> for AtlasStorage<G> {
-    type Output = AtlasTextureList<AtlasTexture<G>>;
+impl std::ops::Index<AtlasTextureKind> for WgpuAtlasStorage {
+    type Output = AtlasTextureList<WgpuAtlasTexture>;
     fn index(&self, kind: AtlasTextureKind) -> &Self::Output {
         match kind {
             crate::AtlasTextureKind::Monochrome => &self.monochrome_textures,
@@ -344,7 +644,7 @@ impl<G: Gpu> std::ops::Index<AtlasTextureKind> for AtlasStorage<G> {
     }
 }
 
-impl<G: Gpu> std::ops::IndexMut<AtlasTextureKind> for AtlasStorage<G> {
+impl std::ops::IndexMut<AtlasTextureKind> for WgpuAtlasStorage {
     fn index_mut(&mut self, kind: AtlasTextureKind) -> &mut Self::Output {
         match kind {
             crate::AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
@@ -353,8 +653,8 @@ impl<G: Gpu> std::ops::IndexMut<AtlasTextureKind> for AtlasStorage<G> {
     }
 }
 
-impl<G: Gpu> std::ops::Index<AtlasTextureId> for AtlasStorage<G> {
-    type Output = AtlasTexture<G>;
+impl std::ops::Index<AtlasTextureId> for WgpuAtlasStorage {
+    type Output = WgpuAtlasTexture;
     fn index(&self, id: AtlasTextureId) -> &Self::Output {
         let textures = match id.kind {
             crate::AtlasTextureKind::Monochrome => &self.monochrome_textures,
@@ -365,22 +665,22 @@ impl<G: Gpu> std::ops::Index<AtlasTextureId> for AtlasStorage<G> {
     }
 }
 
-struct AtlasStorage<G: Gpu> {
-    monochrome_textures: AtlasTextureList<AtlasTexture<G>>,
-    polychrome_textures: AtlasTextureList<AtlasTexture<G>>,
+#[derive(Default)]
+struct WgpuAtlasStorage {
+    monochrome_textures: AtlasTextureList<WgpuAtlasTexture>,
+    polychrome_textures: AtlasTextureList<WgpuAtlasTexture>,
 }
 
-impl<G: Gpu> Default for AtlasStorage<G> {
-    fn default() -> Self {
-        Self {
-            monochrome_textures: AtlasTextureList::default(),
-            polychrome_textures: AtlasTextureList::default(),
-        }
-    }
+pub(crate) struct WgpuTextureInfo {
+    pub raw_view: wgpu::TextureView,
 }
 
-pub(crate) struct TextureInfo<G: Gpu> {
-    pub raw_view: G::TextureView,
+struct PendingUpload {
+    texture_id: AtlasTextureId,
+    bounds: Bounds<DevicePixels>,
+    buffer: wgpu::Buffer,
+    offset: u64,
+    padded_bytes_per_row: u32,
 }
 
 impl From<Size<DevicePixels>> for etagere::Size {
@@ -413,5 +713,55 @@ impl From<etagere::Rectangle> for Bounds<DevicePixels> {
             origin: rectangle.min.into(),
             size: rectangle.size().into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use image::{Frame, Rgba, RgbaImage};
+
+    use crate::headless::HeadlessWindow;
+    use crate::{
+        Context, IntoElement, ObjectFit, ParentElement, Render, RenderImage, Styled, StyledImage,
+        TestAppContext, Window, div, img, px, size,
+    };
+
+    struct Picture(Arc<RenderImage>);
+
+    impl Render for Picture {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().child(
+                img(self.0.clone())
+                    .w(px(200.))
+                    .h(px(100.))
+                    .object_fit(ObjectFit::Fill),
+            )
+        }
+    }
+
+    /// Wider than any GPU's textures. It used to fail validation, which ends
+    /// the process.
+    #[gpui::test]
+    fn an_image_too_large_for_a_texture_is_drawn_smaller(cx: &mut TestAppContext) {
+        const WIDTH: u32 = 40_000;
+        const GREEN: Rgba<u8> = Rgba([0, 255, 0, 255]);
+        const WHITE: Rgba<u8> = Rgba([255; 4]);
+        let image = RgbaImage::from_fn(WIDTH, 40, |x, _| if x < WIDTH / 2 { GREEN } else { WHITE });
+        let image = Arc::new(RenderImage::new([Frame::new(image)]));
+
+        let window = cx.open_window(size(px(200.), px(100.)), move |_, _| Picture(image));
+        let Some(headless) = HeadlessWindow::attach(window, cx) else {
+            return;
+        };
+        let pixels = headless.presented();
+        let (width, height) = headless.size();
+        let pixel = |x: u32| {
+            let index = ((height / 2 * width + x) * 4) as usize;
+            &pixels[index..index + 4]
+        };
+        assert_eq!(pixel(width / 4), GREEN.0);
+        assert_eq!(pixel(width * 3 / 4), WHITE.0);
     }
 }

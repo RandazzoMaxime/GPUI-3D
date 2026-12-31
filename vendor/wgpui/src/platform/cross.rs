@@ -1,24 +1,26 @@
-// Sans aucun backend de rendu compilé, la couche GPU générique n'a aucune instance : code
-// mort et chemins inatteignables attendus.
-#![cfg_attr(not(any(feature = "wgpu", feature = "vulkan", all(feature = "dx12", windows), all(feature = "opengl", windows), all(feature = "metal", target_os = "macos"))), allow(dead_code, unreachable_code, unused_variables))]
-
 pub mod atlas;
+pub(crate) mod compositor;
+pub(crate) mod compositor_thread;
 pub mod dispatcher;
-pub mod gpu;
-pub mod hal;
 pub mod keyboard;
+#[cfg(target_os = "macos")]
+mod macos_open_urls;
 pub mod platform;
 pub mod render_context;
 pub mod renderer;
 pub mod resize_detector;
+#[cfg(not(target_family = "wasm"))]
+mod single_instance;
 pub mod slab;
-// WGSL composé à l'exécution pour wgpu ; les backends natifs le reçoivent compilé par build.rs.
-#[cfg(any(feature = "wgpu", test))]
-pub mod shaders;
 pub mod slab_gpu;
+pub(crate) mod surface_health;
 pub mod surface_registry;
 pub mod text_system;
+#[cfg(not(target_family = "wasm"))]
+mod thread_pool;
 pub mod window;
+#[cfg(target_os = "windows")]
+pub(crate) mod windows_touchpad;
 
 /// Re-export so the `PlatformWindow::with_winit_window` trait method can name this type
 /// without pulling winit into every file that uses `platform.rs`.

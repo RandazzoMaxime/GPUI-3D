@@ -9,8 +9,7 @@ authors = [
 ]
 description = "A community fork of Zed's GPU-accelerated UI framework"
 repository = "https://github.com/gpui-ce/gpui-ce"
-# GPUI-3D : fork modifié, jamais publié sous le nom de gpui-ce.
-publish = false
+publish = true
 license = "Apache-2.0"
 homepage = "https://gpui-ce.github.io/"
 readme = "README.md"
@@ -19,27 +18,15 @@ categories = ["gui"]
 autoexamples = false
 
 [features]
-# GPUI-3D : le renderer est choisi à l'exécution parmi les backends compilés
-# (`RendererBackend`). `wgpu` est le backend historique ; sans lui, aucune dépendance wgpu.
-default = ["font-kit", "wgpu"]
-wgpu = ["dep:wgpu", "dep:ash", "dep:windows-core"]
-# GPUI-3D : renderer UI Vulkan natif (ash), sans wgpu. Shaders traduits par naga au build.
-vulkan = ["dep:ash", "dep:ash-window", "dep:naga"]
-# GPUI-3D : renderer UI D3D12 natif (windows-rs), sans wgpu. WGSL → HLSL (naga) → DXBC (FXC) au build.
-dx12 = ["dep:windows", "dep:windows-core", "dep:naga", "naga/hlsl-out"]
-# GPUI-3D : renderer UI OpenGL 4.5 natif (WGL, glow), sans wgpu. WGSL → GLSL (naga) au build.
-opengl = ["dep:glow", "dep:windows", "dep:naga", "naga/glsl-out"]
-# GPUI-3D : renderer UI Metal natif (objc2-metal), sans wgpu. WGSL → MSL (naga) au build.
-metal = ["dep:objc2-metal", "dep:objc2-quartz-core", "dep:objc2-06", "dep:objc2-foundation-03", "dep:objc2-core-foundation", "dep:naga", "naga/msl-out"]
+default = ["font-kit"]
 test-support = [
     "leak-detection",
     "collections/test-support",
-    "util/test-support",
     "http_client/test-support",
 ]
 inspector = ["gpui_macros/inspector"]
     leak-detection = ["backtrace"]
-    flamegraph = ["dep:bincode", "wgpu"]
+    flamegraph = ["dep:bincode"]
     profile-tracy = ["profiling/profile-with-tracy"]
 
 [lib]
@@ -48,6 +35,7 @@ path = "src/gpui.rs"
 doctest = false
 
 [dependencies]
+native_accesskit = { package = "accesskit", version = "0.25.2" }
 anyhow = "1.0.86"
 async-task = "4.7"
 backtrace = { version = "0.3", optional = true }
@@ -79,7 +67,7 @@ lyon = "1.0"
 parking_lot = "0.12.1"
 pathfinder_geometry = "0.5"
 pin-project = "1.1.10"
-pollster = "0.4.0"
+pollster = "1.0.0"
 # Default features provide only the proc-macros (`scope!`/`function` compile
 # to nothing until a backend like `profile-tracy` is activated).
 profiling = "1"
@@ -88,11 +76,10 @@ raw-window-handle = "0.6"
 refineable = { package = "gpui_refineable", version = "0.2.2" }
 schemars = { version = "1.0", features = ["indexmap2"] }
 seahash = "4.1"
-semver = { version = "1.0", features = ["serde"] }
 serde = { version = "1.0.221", features = ["derive", "rc"] }
 serde_json = { version = "1.0.144", features = ["preserve_order", "raw_value"] }
 slotmap = "1.0.6"
-smallvec = { version = "1.6", features = ["union"] }
+smallvec = { version = "1.6", features = ["const_new", "union"] }
 smol_str = "0.3.6"
 spin = "0.10.0"
 stacksafe = "1.0"
@@ -100,7 +87,10 @@ strum = { version = "0.28.0", features = ["derive"] }
 sum_tree = { package = "gpui_sum_tree", version = "0.2.2" }
 taffy = "=0.9.0"
 thiserror = "2.0.12"
-util_macros = { package = "gpui_util_macros", version = "0.2.2" }
+unicode-segmentation = "1.10"
+unicode-script = "0.5"
+sys-locale = "0.3"
+util = { package = "gpui_util", version = "0.3" }
 uuid = { version = "1.23.2", features = ["v4", "v5", "v7", "serde", "js"] }
 waker-fn = "1.2.0"
 ordered-float = "5.3.0"
@@ -108,12 +98,12 @@ ordered-float = "5.3.0"
 # WASM-specific (optional, gated by `wasm` feature)
 wasm-bindgen = { version = "0.2", optional = true }
 wasm-bindgen-futures = { version = "0.4", optional = true }
-accesskit = "0.25"
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 getrandom = { version = "0.4", features = ["wasm_js"] }
 winit = "0.30.12"
-wgpu = { version = "30", optional = true, default-features = false, features = [
+wgpu = { version = "31", default-features = false, features = [
+    "std",
     "web",
     "webgpu",
     "wgsl",
@@ -130,26 +120,20 @@ wasm-bindgen = "0.2"
 web-time = "1.0"
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-device_query = "2.1"
+clipboard-rs = { version = "0.3.5", default-features = false, features = ["image", "wayland"] }
 winit = "0.30.12"
-wgpu = { version = "30", optional = true, default-features = false, features = [
+wgpu = { version = "31", default-features = false, features = [
     "web",
     "webgpu",
     "dx12",
-    "vulkan",
-    "vulkan-portability",
     "metal",
-    "gles",
+    "vulkan",
     "wgsl",
     "fragile-send-sync-non-atomic-wasm",
 ] }
-# GPUI-3D : poignées Vulkan brutes exposées aux moteurs natifs (même version que wgpu-hal 30).
-ash = { version = "0.38", optional = true }
-ash-window = { version = "0.13", optional = true }
-priority-threadpool = { git = "https://github.com/tristanpoland/priority-threadpool", rev = "bb1ab91" }
-arboard = "3.6.1"
+arboard = { version = "3.6.1", features = ["wayland-data-control"] }
 font-kit = { version = "0.14.3", optional = true }
-http_client = { package = "gpui_http_client", version = "0.2.2" }
+http_client = { package = "gpui_ce_http_client", path = "http_client" }
 libc = "0.2"
 num_cpus = "1.13"
 open = "5.3.5"
@@ -161,71 +145,61 @@ resvg = { version = "0.47.0", default-features = false, features = [
     "system-fonts",
     "memmap-fonts",
 ] }
-rfd = "0.17.2"
+rfd = "0.18.0"
 smol = "2.0"
-util = { package = "gpui_util", version = "0.2.2" }
-util_macros = { package = "gpui_util_macros", version = "0.2.2" }
 usvg = { version = "0.47.0", default-features = false }
+
+[target.'cfg(not(any(target_family = "wasm", target_os = "macos")))'.dependencies]
+device_query = "4.0"
+
+# Precision touchpad scrolling (DirectManipulation) and the background
+# executor's high-resolution timers.
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_DirectManipulation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Threading",
+    "Win32_UI_Input_Pointer",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+# `#[implement]` expands to paths into it.
+windows-core = "0.62"
+
+[target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))'.dependencies]
+accesskit_winit = { version = "0.34.3", default-features = false, features = ["rwh_06"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-video = "0.5.2"
+dispatch2 = "0.3"
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["CALayer"] }
 objc2 = "0.5"
-objc2-app-kit = { version = "0.2", features = ["NSApplication", "NSImage"] }
-objc2-foundation = { version = "0.2", features = ["NSData"] }
-# GPUI-3D : Metal natif (feature `metal`), même famille objc2 que wgpu-hal 30.
-objc2-06 = { package = "objc2", version = "0.6", optional = true }
-objc2-foundation-03 = { package = "objc2-foundation", version = "0.3", optional = true }
-objc2-metal = { version = "0.3", optional = true }
-objc2-core-foundation = { version = "0.3", optional = true }
-objc2-quartz-core = { version = "0.3", optional = true, features = ["CALayer", "CAMetalLayer", "objc2-metal"] }
-
-[target.'cfg(windows)'.dependencies]
-# GPUI-3D : poignées D3D12 brutes (`Interface::as_raw`), même version que wgpu-hal 30.
-windows-core = { version = "0.62", optional = true }
-windows = { version = "0.62", optional = true, features = [
-    "Win32_Foundation",
-    "Win32_Security",
-    "Win32_Graphics_Direct3D",
-    "Win32_Graphics_Direct3D12",
-    "Win32_Graphics_Dxgi",
-    "Win32_Graphics_Dxgi_Common",
-    "Win32_Graphics_Gdi",
-    "Win32_Graphics_OpenGL",
-    "Win32_System_LibraryLoader",
-    "Win32_System_Threading",
-    "Win32_UI_WindowsAndMessaging",
-] }
-glow = { version = "0.17", optional = true }
+objc2-app-kit = { version = "0.2", features = ["NSApplication", "NSImage", "NSView", "NSWindow"] }
+objc2-foundation = { version = "0.2", features = ["NSData", "NSAppleEventDescriptor", "NSAppleEventManager", "NSDictionary", "NSString", "NSURL", "NSUserDefaults"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+accesskit_winit = { version = "0.34.3", default-features = false, features = ["accesskit_unix", "async-io"] }
 x11-dl = "2.21.0"
-
-[build-dependencies]
-# GPUI-3D : WGSL → SPIR-V hors ligne (feature `vulkan`), même version que wgpu 30.
-naga = { version = "30", optional = true, features = ["wgsl-in", "spv-out"] }
-# GPUI-3D : compilateur HLSL → DXBC (d3dcompiler_47, présent sur tout Windows 10+), feature `dx12`.
-windows = { version = "0.62", optional = true, features = [
-    "Win32_Graphics_Direct3D",
-    "Win32_Graphics_Direct3D_Fxc",
-] }
 
 [dev-dependencies]
 backtrace = "0.3"
-helio = { git = "https://github.com/Far-Beyond-Pulsar/Helio", rev = "04a38328c6d1329272072ade89d07098737df6b8" }
-helio-default-graphs = { git = "https://github.com/Far-Beyond-Pulsar/Helio", rev = "04a38328c6d1329272072ade89d07098737df6b8" }
 glam = "0.33"
+libloading = "0.8"
 env_logger = "0.11"
 collections = { package = "gpui_collections", version = "0.2.2", features = [
     "test-support",
 ] }
-http_client = { package = "gpui_http_client", version = "0.2.2", features = [
+http_client = { package = "gpui_ce_http_client", path = "http_client", features = [
     "test-support",
 ] }
 lyon = { version = "1.0", features = ["extra"] }
-pretty_assertions = { version = "1.3.0", features = ["unstable"] }
 rand = "0.10"
-unicode-segmentation = "1.10"
-util = { package = "gpui_util", version = "0.2.2", features = ["test-support"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-app-kit = { version = "0.2", features = ["NSPasteboard", "NSPasteboardItem"] }
 
 [[example]]
 name = "karaoke_text"
@@ -250,6 +224,10 @@ path = "examples/learn/interactive_elements.rs"
 [[example]]
 name = "creating_components"
 path = "examples/learn/creating_components.rs"
+
+[[example]]
+name = "task_list"
+path = "examples/learn/task_list.rs"
 
 [[example]]
 name = "layout"
@@ -280,24 +258,20 @@ name = "emoji_display"
 path = "examples/learn/emoji_display.rs"
 
 [[example]]
-name = "wgpu_surface"
-path = "examples/learn/wgpu_surface.rs"
-required-features = ["wgpu"]
-
-[[example]]
 name = "wgpu_surface_basic"
 path = "examples/learn/wgpu_surface_basic.rs"
-required-features = ["wgpu"]
 
 [[example]]
 name = "wgpu_surface_quad"
 path = "examples/learn/wgpu_surface_quad.rs"
-required-features = ["wgpu"]
 
 [[example]]
 name = "wgpu_surface_stress"
 path = "examples/learn/wgpu_surface_stress.rs"
-required-features = ["wgpu"]
+
+[[example]]
+name = "compositor_gate"
+path = "examples/learn/compositor_gate.rs"
 
 [[example]]
 name = "mouse_events"
@@ -435,6 +409,11 @@ codegen-units = 16
 
 [lints.rust]
 unexpected_cfgs = { level = "allow" }
+# Pulsar-Native builds this crate as a path dependency (submodule), so cargo
+# prints its rustc warnings in every engine build; Pulsar's own crates warn
+# and fail CI on theirs. Keep this crate's quiet there; deny-level lints
+# above and below still apply (Pulsar-Native#1644).
+warnings = { level = "allow", priority = -1 }
 
 [lints.clippy]
 dbg_macro = "deny"
@@ -449,3 +428,12 @@ single_range_in_vec_init = "allow"
 too_many_arguments = "allow"
 large_enum_variant = "allow"
 nonminimal_bool = "allow"
+
+[[test]]
+name = "dll_ui_stress"
+path = "tests/dll_ui_stress.rs"
+required-features = ["test-support"]
+
+[[example]]
+name = "accessible_button"
+path = "examples/learn/accessible_button.rs"

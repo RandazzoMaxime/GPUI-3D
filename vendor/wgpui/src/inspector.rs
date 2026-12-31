@@ -77,6 +77,7 @@ mod conditional {
         /// CPU+GPU flamegraph/profiler panel, backed by the `flamegraph` capture engine.
         #[cfg(feature = "flamegraph")]
         Profiler,
+        Utilities,
     }
 
     impl InspectorTab {
@@ -102,6 +103,7 @@ mod conditional {
                 InspectorTab::EventListeners => "Listeners",
                 #[cfg(feature = "flamegraph")]
                 InspectorTab::Profiler => "Profiler",
+                InspectorTab::Utilities => "Utilities",
             }
         }
     }
@@ -424,11 +426,6 @@ mod conditional {
         /// Get the active element's layout info.
         pub fn active_layout(&self) -> Option<&InspectorLayoutInfo> {
             self.active_layout.as_ref()
-        }
-
-        /// Set layout info for the active element.
-        pub(crate) fn set_active_layout(&mut self, layout: InspectorLayoutInfo) {
-            self.active_layout = Some(layout);
         }
 
         /// Whether a tree node is collapsed.

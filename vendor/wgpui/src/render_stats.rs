@@ -49,26 +49,44 @@ static ENABLED: LazyLock<bool> = LazyLock::new(|| {
         .unwrap_or(false)
 });
 
+// Per thread: a test that forces the stats on records only what its own
+// thread draws (a GPUI test draws on its own thread), not the frames tests
+// beside it draw at the same time (Pulsar-Native#1034).
 #[cfg(any(test, feature = "test-support"))]
-static FORCE_ENABLED: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    static FORCE_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// Whether instrumentation is on. Check this before doing any work that only
 /// exists to feed the stats.
 #[inline]
 pub fn enabled() -> bool {
     #[cfg(any(test, feature = "test-support"))]
-    if FORCE_ENABLED.load(Ordering::Relaxed) {
+    if FORCE_ENABLED.with(std::cell::Cell::get) {
         return true;
     }
     *ENABLED
 }
 
-/// Turn instrumentation on regardless of `WGPUI_RENDER_STATS`, so tests can
-/// exercise the recording paths without depending on ambient environment
-/// variables. Only available in test builds.
+/// Turn instrumentation on for the calling thread regardless of
+/// `WGPUI_RENDER_STATS`, so tests can exercise the recording paths without
+/// depending on ambient environment variables. Only available in test
+/// builds; hold [`exclusive`] around it, since the registry it records into
+/// is still shared.
 #[cfg(any(test, feature = "test-support"))]
 pub fn set_force_enabled(force: bool) {
-    FORCE_ENABLED.store(force, Ordering::Relaxed);
+    FORCE_ENABLED.with(|forced| forced.set(force));
+}
+
+/// Serializes the tests that use the process-global registry: anything that
+/// forces instrumentation on or off, resets it, or compares snapshots. One
+/// such test running beside another can switch the stats off or clear them
+/// in the middle of its measurement (Pulsar-Native#1034). Hold the guard for
+/// the whole test.
+#[cfg(any(test, feature = "test-support"))]
+pub fn exclusive() -> parking_lot::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock()
 }
 
 #[derive(Default)]
@@ -130,28 +148,190 @@ pub fn add(name: &'static str, amount: u64) {
     REGISTRY.bump_counter(name, amount);
 }
 
+/// Bump a counter whose name is `group` followed by a runtime `tag` (an
+/// element type, a notified entity type, a call site).
+///
+/// Counters are keyed by `&'static str`, so each distinct `(group, tag)` pair is
+/// formatted and leaked exactly once and cached; every later bump is one map
+/// lookup. Intended for small, bounded tag sets (type names, call sites), and
+/// only does any work while stats are enabled.
+pub fn count_tagged(group: &'static str, tag: &'static str) {
+    if !enabled() {
+        return;
+    }
+    static NAMES: LazyLock<Mutex<std::collections::HashMap<(usize, usize), &'static str>>> =
+        LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+    // Both halves are `'static`, so their addresses identify the string.
+    let key = (group.as_ptr() as usize, tag.as_ptr() as usize);
+    let name = *NAMES
+        .lock()
+        .entry(key)
+        .or_insert_with(|| Box::leak(format!("{group}{tag}").into_boxed_str()));
+    REGISTRY.bump_counter(name, 1);
+}
+
+/// Like [`count_tagged`], additionally naming a `#[track_caller]` call site:
+/// the counter is `"{group}{tag} @ {file}:{line}"`. Used to find which
+/// `cx.notify()` call keeps invalidating a view.
+pub fn count_site(
+    group: &'static str,
+    tag: &'static str,
+    location: &'static std::panic::Location<'static>,
+) {
+    if !enabled() {
+        return;
+    }
+    static NAMES: LazyLock<Mutex<std::collections::HashMap<(usize, usize, usize), &'static str>>> =
+        LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+    let key = (
+        group.as_ptr() as usize,
+        tag.as_ptr() as usize,
+        location as *const _ as usize,
+    );
+    let name = *NAMES.lock().entry(key).or_insert_with(|| {
+        Box::leak(
+            format!("{group}{tag} @ {}:{}", location.file(), location.line()).into_boxed_str(),
+        )
+    });
+    REGISTRY.bump_counter(name, 1);
+}
+
+/// Bridge to an embedder's span profiler (the engine's flamegraph).
+///
+/// wgpui cannot depend on the engine's profiler crate, and the crates.io
+/// `profiling` crate it does link is a separate instance with its own global
+/// state, so nothing recorded through it can ever reach the engine flamegraph.
+/// The embedder installs this once at startup; every [`scope`] (and
+/// [`external_scope`]) then also opens an embedder span for the same interval.
+pub struct ScopeHook {
+    /// Cheap check (one relaxed atomic load) for whether the embedder wants spans.
+    pub enabled: fn() -> bool,
+    /// Open a span named `name`. The returned guard closes it on drop. It must
+    /// be `Send` because a [`Scope`] may be moved across threads with its owner.
+    pub begin: fn(&'static str) -> Box<dyn Send>,
+    /// Like `begin` for a name built at runtime (a task's spawn location, a
+    /// view's type). Only called while `enabled()`, so the allocation is free
+    /// when the embedder is not recording.
+    pub begin_owned: fn(String) -> Box<dyn Send>,
+    /// Record a span that already finished, `elapsed` ago, at the current
+    /// nesting depth. Lets hot per-item sites time themselves with one clock
+    /// read and only emit a span when the item was slow.
+    pub record_elapsed: fn(String, Duration),
+}
+
+static SCOPE_HOOK: std::sync::OnceLock<ScopeHook> = std::sync::OnceLock::new();
+
+/// Install the embedder span bridge. Only the first call takes effect.
+pub fn set_scope_hook(hook: ScopeHook) {
+    let _ = SCOPE_HOOK.set(hook);
+}
+
+/// Open an embedder span only (no stats timer). `None` when no hook is
+/// installed or the embedder is not recording.
+#[inline]
+pub fn external_scope(name: &'static str) -> Option<Box<dyn Send>> {
+    let hook = SCOPE_HOOK.get()?;
+    if !(hook.enabled)() {
+        return None;
+    }
+    Some((hook.begin)(name))
+}
+
+/// Whether the embedder profiler is recording. One relaxed load; check before
+/// doing any work (clock reads, name formatting) that only feeds spans.
+#[inline]
+pub fn external_enabled() -> bool {
+    SCOPE_HOOK.get().is_some_and(|hook| (hook.enabled)())
+}
+
+/// Open an embedder span whose name is built lazily. The closure runs only while
+/// the embedder is recording.
+#[inline]
+pub fn external_scope_with(name: impl FnOnce() -> String) -> Option<Box<dyn Send>> {
+    let hook = SCOPE_HOOK.get()?;
+    if !(hook.enabled)() {
+        return None;
+    }
+    Some((hook.begin_owned)(name()))
+}
+
+/// Emit a finished span only if it took at least `min`. `start` should come from
+/// `Instant::now()` taken only when [`external_enabled`] (pass `None` otherwise).
+#[inline]
+pub fn external_record_if_slow(start: Option<Instant>, min: Duration, name: impl FnOnce() -> String) {
+    let Some(start) = start else { return };
+    let elapsed = start.elapsed();
+    if elapsed < min {
+        return;
+    }
+    if let Some(hook) = SCOPE_HOOK.get() {
+        (hook.record_elapsed)(name(), elapsed);
+    }
+}
+
+/// Zero-duration marker naming a caller: `what @ file:line`. Pair with
+/// `#[track_caller]` on the function being observed to learn who invoked it.
+#[inline]
+pub fn external_caller_marker(what: &'static str, location: &'static std::panic::Location<'static>) {
+    if !external_enabled() {
+        return;
+    }
+    external_record_if_slow(Some(Instant::now()), Duration::ZERO, || {
+        format!("{what} @ {}:{}", location.file(), location.line())
+    });
+}
+
+/// Clock read for [`external_record_if_slow`], skipped when not recording.
+#[inline]
+pub fn external_timer() -> Option<Instant> {
+    external_enabled().then(Instant::now)
+}
+
 /// RAII timer. Records on drop.
 pub struct Scope {
     name: &'static str,
-    start: Instant,
+    /// `Some` only when stats are enabled, so a flamegraph-only scope does not
+    /// pollute the once-per-second stats dump.
+    start: Option<Instant>,
+    /// Closes the embedder span when the scope ends.
+    _external: Option<Box<dyn Send>>,
 }
 
 impl Drop for Scope {
     fn drop(&mut self) {
-        record(self.name, self.start.elapsed());
+        if let Some(start) = self.start {
+            record(self.name, start.elapsed());
+        }
     }
 }
 
-/// Start a scoped timer. Returns `None` when instrumentation is disabled, so the
-/// whole thing costs one atomic load.
+/// Start a scoped timer. Returns `None` when both the stats dump and the
+/// embedder profiler are disabled, so the idle cost is two atomic loads.
 #[inline]
 pub fn scope(name: &'static str) -> Option<Scope> {
+    let stats = enabled();
+    let external = external_scope(name);
+    if !stats && external.is_none() {
+        return None;
+    }
+    Some(Scope {
+        name,
+        start: stats.then(Instant::now),
+        _external: external,
+    })
+}
+
+/// Like [`scope`] but never opens an embedder span. For sites that run once per
+/// element, where a span each would flood the flamegraph.
+#[inline]
+pub fn scope_stats_only(name: &'static str) -> Option<Scope> {
     if !enabled() {
         return None;
     }
     Some(Scope {
         name,
-        start: Instant::now(),
+        start: Some(Instant::now()),
+        _external: None,
     })
 }
 
@@ -316,9 +496,8 @@ mod tests {
     // Registry state (`FORCE_ENABLED` and the timer/counter accumulators) is
     // process-global, and parallel tests drive real draw paths whose stats
     // call sites become live whenever force-enablement is on. Every test that
-    // touches the registry therefore holds this lock for its whole body,
+    // touches the registry therefore holds `exclusive()` for its whole body,
     // including helpers such as `ForceEnabled`.
-    static SERIALIZATION: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
     // Only stat names owned by this module. Sibling tests exercising real
     // render paths can add entries under other names while force-enablement
@@ -342,7 +521,7 @@ mod tests {
         }
     }
 
-    /// Must be created while holding [`SERIALIZATION`].
+    /// Must be created while holding [`exclusive`].
     struct ForceEnabled;
 
     impl ForceEnabled {
@@ -360,7 +539,7 @@ mod tests {
 
     #[test]
     fn force_enabled_overrides_the_environment_flag() {
-        let _serialization_guard = SERIALIZATION.lock();
+        let _serialization_guard = exclusive();
         set_force_enabled(true);
         assert!(enabled());
         set_force_enabled(false);
@@ -369,7 +548,7 @@ mod tests {
 
     #[test]
     fn counters_accumulate_by_one_and_by_added_amount() {
-        let _serialization_guard = SERIALIZATION.lock();
+        let _serialization_guard = exclusive();
         let _force_enabled = ForceEnabled::new();
         reset();
         count("test: frames drawn");
@@ -385,7 +564,7 @@ mod tests {
 
     #[test]
     fn snapshot_reads_without_consuming() {
-        let _serialization_guard = SERIALIZATION.lock();
+        let _serialization_guard = exclusive();
         let _force_enabled = ForceEnabled::new();
         reset();
         add("test: uniform bytes written", 96);
@@ -409,7 +588,7 @@ mod tests {
 
     #[test]
     fn timers_accumulate_from_record_and_scope() {
-        let _serialization_guard = SERIALIZATION.lock();
+        let _serialization_guard = exclusive();
         let _force_enabled = ForceEnabled::new();
         reset();
         record("test: gpu upload", Duration::from_millis(2));
@@ -432,7 +611,7 @@ mod tests {
 
     #[test]
     fn snapshot_and_reset_bypass_enablement_and_reporting_gates() {
-        let _serialization_guard = SERIALIZATION.lock();
+        let _serialization_guard = exclusive();
         set_force_enabled(false);
         reset();
         REGISTRY.record_sample("test: manual stage", 1_000);
@@ -452,4 +631,21 @@ mod tests {
         assert!(drained.counters.is_empty());
         assert!(drained.timers.is_empty());
     }
+}
+
+static UNCAPPED_PRESENTATION: AtomicBool = AtomicBool::new(false);
+
+/// Lift (or restore) the presentation cap process-wide. While set, each window's
+/// renderer switches its swapchain to the present mode that waits least
+/// (`Immediate`, which may tear), so presentation is not limited by the display
+/// even where `Mailbox` is not offered. Used by the profiler's "uncap frame rate"
+/// recording option.
+pub fn set_uncapped_presentation(uncapped: bool) {
+    UNCAPPED_PRESENTATION.store(uncapped, Ordering::Relaxed);
+}
+
+/// Whether the presentation cap is currently lifted.
+#[inline]
+pub fn uncapped_presentation() -> bool {
+    UNCAPPED_PRESENTATION.load(Ordering::Relaxed)
 }

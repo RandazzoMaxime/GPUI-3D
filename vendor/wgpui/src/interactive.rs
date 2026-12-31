@@ -1,6 +1,7 @@
+#![allow(missing_docs)]
 use crate::{
-    Bounds, Capslock, Context, Empty, IntoElement, Keystroke, Modifiers, Pixels, Point, Render,
-    Window, point, px, seal::Sealed,
+    Bounds, Capslock, Context, Empty, IntoElement, Keystroke, ModifierSides, Modifiers, Pixels,
+    Point, Render, Window, point, seal::Sealed,
 };
 use smallvec::SmallVec;
 use std::{any::Any, fmt::Debug, ops::Deref, path::PathBuf};
@@ -29,6 +30,12 @@ pub struct KeyDownEvent {
     /// Whether to prefer character input over keybindings for this keystroke.
     /// In some cases, like AltGr on Windows, modifiers are significant for character input.
     pub prefer_character_input: bool,
+}
+
+impl crate::AsKeystroke for KeyDownEvent {
+    fn as_keystroke(&self) -> &Keystroke {
+        &self.keystroke
+    }
 }
 
 impl Sealed for KeyDownEvent {}
@@ -61,6 +68,11 @@ pub struct ModifiersChangedEvent {
     pub modifiers: Modifiers,
     /// The new state of the capslock key
     pub capslock: Capslock,
+    /// Which physical modifier keys are down, for those who tell the left
+    /// one from the right. `None` where the platform does not say (a
+    /// simulated event). A key's side can be known one event after
+    /// `modifiers` says it is down: the platform then sends another event.
+    pub sides: Option<ModifierSides>,
 }
 
 impl Sealed for ModifiersChangedEvent {}
@@ -81,7 +93,7 @@ impl Deref for ModifiersChangedEvent {
 
 /// The phase of a touch motion event.
 /// Based on the winit enum of the same name.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TouchPhase {
     /// The touch started.
     Started,
@@ -90,6 +102,8 @@ pub enum TouchPhase {
     Moved,
     /// The touch phase has ended
     Ended,
+    /// The gesture was cancelled by the platform or a competing pointer.
+    Cancelled,
 }
 
 /// A mouse down event from the platform
@@ -191,6 +205,59 @@ pub enum ClickEvent {
     Mouse(MouseClickEvent),
     /// A click event trigger by a keyboard button being pressed and released.
     Keyboard(KeyboardClickEvent),
+    /// Activation requested by assistive technology.
+    Accessibility(Bounds<Pixels>),
+}
+
+/// Compatibility events used by touch-aware controls.
+#[allow(missing_docs)]
+#[derive(Clone, Copy, Debug)]
+#[allow(missing_docs)]
+pub struct LongPressEvent {
+    pub phase: crate::TouchPhase,
+    pub start_position: crate::Point<crate::Pixels>,
+    pub position: crate::Point<crate::Pixels>,
+}
+
+impl Sealed for LongPressEvent {}
+impl InputEvent for LongPressEvent {
+    fn to_platform_input(self) -> PlatformInput {
+        PlatformInput::LongPress(self)
+    }
+}
+impl MouseEvent for LongPressEvent {}
+
+#[allow(missing_docs)]
+#[derive(Clone, Copy, Debug)]
+pub struct TouchDragEvent {
+    pub phase: crate::TouchPhase,
+    pub start_position: crate::Point<crate::Pixels>,
+    pub position: crate::Point<crate::Pixels>,
+}
+
+impl Sealed for TouchDragEvent {}
+impl InputEvent for TouchDragEvent {
+    fn to_platform_input(self) -> PlatformInput {
+        PlatformInput::TouchDrag(self)
+    }
+}
+impl MouseEvent for TouchDragEvent {}
+
+#[allow(missing_docs)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Toggled { True, False, Mixed }
+
+#[allow(missing_docs)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Orientation { Horizontal, Vertical }
+
+#[allow(missing_docs)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccessibleAction {
+    Click,
+    Increment,
+    Decrement,
+    SetValue,
 }
 
 impl Default for ClickEvent {
@@ -207,7 +274,7 @@ impl ClickEvent {
     pub fn modifiers(&self) -> Modifiers {
         match self {
             // Click events are only generated from keyboard events _without any modifiers_, so we know the modifiers are always Default
-            ClickEvent::Keyboard(_) => Modifiers::default(),
+            ClickEvent::Keyboard(_) | ClickEvent::Accessibility(_) => Modifiers::default(),
             // Click events on the web only reflect the modifiers for the keyup event,
             // tested via observing the behavior of the `ClickEvent.shiftKey` field in Chrome 138
             // under various combinations of modifiers and keyUp / keyDown events.
@@ -222,6 +289,7 @@ impl ClickEvent {
     pub fn position(&self) -> Point<Pixels> {
         match self {
             ClickEvent::Keyboard(event) => event.bounds.bottom_left(),
+            ClickEvent::Accessibility(bounds) => bounds.bottom_left(),
             ClickEvent::Mouse(event) => event.up.position,
         }
     }
@@ -232,7 +300,7 @@ impl ClickEvent {
     /// `Mouse`: The position of the mouse when the button was released.
     pub fn mouse_position(&self) -> Option<Point<Pixels>> {
         match self {
-            ClickEvent::Keyboard(_) => None,
+            ClickEvent::Keyboard(_) | ClickEvent::Accessibility(_) => None,
             ClickEvent::Mouse(event) => Some(event.up.position),
         }
     }
@@ -243,22 +311,9 @@ impl ClickEvent {
     /// `Mouse`: Whether the right button was pressed and released
     pub fn is_right_click(&self) -> bool {
         match self {
-            ClickEvent::Keyboard(_) => false,
+            ClickEvent::Keyboard(_) | ClickEvent::Accessibility(_) => false,
             ClickEvent::Mouse(event) => {
                 event.down.button == MouseButton::Right && event.up.button == MouseButton::Right
-            }
-        }
-    }
-
-    /// Compat (voir src/compat.rs) : clic du bouton du milieu.
-    ///
-    /// `Keyboard`: false
-    /// `Mouse`: Whether the middle button was pressed and released
-    pub fn is_middle_click(&self) -> bool {
-        match self {
-            ClickEvent::Keyboard(_) => false,
-            ClickEvent::Mouse(event) => {
-                event.down.button == MouseButton::Middle && event.up.button == MouseButton::Middle
             }
         }
     }
@@ -269,7 +324,7 @@ impl ClickEvent {
     /// `Mouse`: Left button pressed and released
     pub fn standard_click(&self) -> bool {
         match self {
-            ClickEvent::Keyboard(_) => true,
+            ClickEvent::Keyboard(_) | ClickEvent::Accessibility(_) => true,
             ClickEvent::Mouse(event) => {
                 event.down.button == MouseButton::Left && event.up.button == MouseButton::Left
             }
@@ -282,7 +337,7 @@ impl ClickEvent {
     /// `Mouse`: Whether this was the first focusing click
     pub fn first_focus(&self) -> bool {
         match self {
-            ClickEvent::Keyboard(_) => false,
+            ClickEvent::Keyboard(_) | ClickEvent::Accessibility(_) => false,
             ClickEvent::Mouse(event) => event.down.first_mouse,
         }
     }
@@ -293,7 +348,7 @@ impl ClickEvent {
     /// `Mouse`: Count of clicks from MouseUpEvent
     pub fn click_count(&self) -> usize {
         match self {
-            ClickEvent::Keyboard(_) => 1,
+            ClickEvent::Keyboard(_) | ClickEvent::Accessibility(_) => 1,
             ClickEvent::Mouse(event) => event.up.click_count,
         }
     }
@@ -301,7 +356,7 @@ impl ClickEvent {
     /// Returns whether the click event is generated by a keyboard event
     pub fn is_keyboard(&self) -> bool {
         match self {
-            ClickEvent::Mouse(_) => false,
+            ClickEvent::Mouse(_) | ClickEvent::Accessibility(_) => false,
             ClickEvent::Keyboard(_) => true,
         }
     }
@@ -450,19 +505,6 @@ impl ScrollDelta {
         }
     }
 
-    /// Pixels for one `Lines(1.0)` unit on overflow/list scroll.
-    ///
-    /// winit on Windows reports `±1.0` per mouse-wheel notch (`WM_MOUSEWHEEL` /
-    /// `WHEEL_DELTA`) and does not apply `SPI_GETWHEELSCROLLLINES`. Chromium
-    /// maps a default notch to 100px; 55px matches common desktop toolkits (~54px).
-    pub const OVERFLOW_LINE_PX: f32 = 55.0;
-
-    /// Line-delta → pixels for panel/list overflow. Trackpad `Pixels` pass
-    /// through unchanged.
-    pub fn overflow_pixel_delta(&self) -> Point<Pixels> {
-        self.pixel_delta(px(Self::OVERFLOW_LINE_PX))
-    }
-
     /// Combines two scroll deltas into one.
     /// If the signs of the deltas are the same (both positive or both negative),
     /// the deltas are added together. If the signs are opposite, the second delta
@@ -603,6 +645,10 @@ pub enum PlatformInput {
     MouseExited(MouseExitEvent),
     /// The scroll wheel was used.
     ScrollWheel(ScrollWheelEvent),
+    /// A synthesized long-press gesture.
+    LongPress(LongPressEvent),
+    /// A synthesized touch-drag gesture.
+    TouchDrag(TouchDragEvent),
     /// Files were dragged and dropped onto the window.
     FileDrop(FileDropEvent),
 }
@@ -618,6 +664,8 @@ impl PlatformInput {
             PlatformInput::MouseMove(event) => Some(event),
             PlatformInput::MouseExited(event) => Some(event),
             PlatformInput::ScrollWheel(event) => Some(event),
+            PlatformInput::LongPress(event) => Some(event),
+            PlatformInput::TouchDrag(event) => Some(event),
             PlatformInput::FileDrop(event) => Some(event),
         }
     }
@@ -632,6 +680,8 @@ impl PlatformInput {
             PlatformInput::MouseMove(_) => None,
             PlatformInput::MouseExited(_) => None,
             PlatformInput::ScrollWheel(_) => None,
+            PlatformInput::LongPress(_) => None,
+            PlatformInput::TouchDrag(_) => None,
             PlatformInput::FileDrop(_) => None,
         }
     }
