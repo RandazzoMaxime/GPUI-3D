@@ -30,8 +30,9 @@ impl Ui {
         Self::Wgpu(Backends::from_env().filter(|b| !b.is_empty()).unwrap_or(Backends::all()))
     }
 
+    /// For `Application::with_wgpu_options`, when you open the window yourself.
     #[cfg(feature = "wgpu")]
-    pub(crate) fn options(self) -> WgpuOptions {
+    pub fn options(self) -> WgpuOptions {
         let backends = match self {
             Self::Wgpu(backends) => backends,
             #[cfg(feature = "vulkan")]
@@ -48,7 +49,7 @@ impl Ui {
     }
 
     #[cfg(not(feature = "wgpu"))]
-    pub(crate) fn options(self) -> WgpuOptions {
+    pub fn options(self) -> WgpuOptions {
         WgpuOptions::default()
     }
 }

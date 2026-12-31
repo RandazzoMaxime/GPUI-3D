@@ -16,14 +16,18 @@ pub mod slices;
 mod slider;
 mod ui;
 mod view;
+mod viewport;
 
 use gpui::{App, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
 
 pub use camera::{FAR, FOV_Y, NEAR, OrbitCamera, Scene};
 pub use cube::{CUBE_INDICES, CUBE_VERTICES};
+/// The GPUI this shell is built on: use it, so your app and the shell share one.
+pub use gpui;
 pub use gpui::{NativeBackBuffer, NativeDevice, NativeTexture, SURFACE_FORMAT, WgpuSurfaceHandle as Surface};
 pub use slider::Slider;
 pub use ui::Ui;
+pub use viewport::{FpsLabel, Viewport};
 #[cfg(feature = "wgpu")]
 pub use wgpu;
 
