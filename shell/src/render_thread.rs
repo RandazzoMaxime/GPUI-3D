@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::{OrbitCamera, Renderer, Scene, Surface};
+use crate::{NativeDevice, OrbitCamera, Renderer, Scene, Surface};
 
 /// What the UI and the engine share. Gestures and sliders write it without notifying GPUI:
 /// the next frame reads it.
@@ -76,7 +76,11 @@ fn bench<R: Renderer>(surface: &Surface, shared: &Shared, length: Duration) {
         let frame = Instant::now();
         let guard = surface.submit_guard();
         let drawn = renderer.render(surface, &scene);
-        surface.device().poll(gpui::wait_for_gpu()).ok();
+        // A native OpenGL engine ends its frame with `glFinish` on its own context. Polling would
+        // wait on the UI's context, whose lock is held through vsync.
+        if !matches!(surface.native_device(), Some(NativeDevice::OpenGl { .. })) {
+            surface.device().poll(gpui::wait_for_gpu()).ok();
+        }
         drop(guard);
         if drawn && frame > start {
             times.push(frame.elapsed().as_secs_f64() * 1000.0);
