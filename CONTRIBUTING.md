@@ -9,7 +9,7 @@ This repository accepts contributions **from forks only**.
 3. Open a pull request against `main`.
 4. Wait for the maintainer to review and merge.
 
-By opening a pull request, you license your contribution under [0BSD](LICENSE), same as the original GPUI-3D code.
+By opening a pull request, you license your contribution under [MIT](LICENSE), same as the original GPUI-3D code.
 
 ## Before you open it
 

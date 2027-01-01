@@ -7,7 +7,7 @@ exclude = ["templates", "vendor/wgpui"]
 [workspace.package]
 version = "0.2.0"
 edition = "2024"
-license = "0BSD"
+license = "MIT"
 publish = false
 
 [workspace.dependencies]
