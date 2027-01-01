@@ -70,7 +70,7 @@ struct QuadVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) @interpolate(flat) border_color: vec4<f32>,
     @location(1) @interpolate(flat) quad_id: u32,
-    // Solid, square and borderless: the fragment needs no storage read.
+    // GPUI-3D: solid, square and borderless needs no storage read.
     @location(2) @interpolate(flat) plain_solid: u32,
     @location(3) @interpolate(flat) background_solid: vec4<f32>,
     @location(4) @interpolate(flat) background_color0: vec4<f32>,
