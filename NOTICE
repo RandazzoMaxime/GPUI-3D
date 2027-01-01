@@ -61,8 +61,3 @@ anti-aliased lines (CC0, https://madebyevan.com/shaders/grid/).
 The depth of field in demos/postfx/src/effects.wgsl follows the method Dennis
 Gustafsson describes in "Bokeh depth of field in a single pass"
 (https://blog.voxagon.se/2018/05/04/bokeh-depth-of-field-in-single-pass.html).
-
-The git history holds a first playground shader (commit f3db5bb, replaced in
-ab5e0b0) that closely follows kishimisu's "An introduction to Shader Art Coding"
-(https://www.shadertoy.com/view/mtyGWy). That version is not ours to license:
-0BSD does not cover it, and its author's terms apply.
