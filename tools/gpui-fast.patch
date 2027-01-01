@@ -1,0 +1,55 @@
+Changes to GPUI Fast (https://github.com/longbridge/gpui-fast) at the commit tools/gpui-fast.sh pins.
+Licensed under Apache-2.0, as GPUI Fast is.
+
+diff --git a/crates/gpui_platform_windows/Cargo.toml b/crates/gpui_platform_windows/Cargo.toml
+index e9a74d7..599a1a0 100644
+--- a/crates/gpui_platform_windows/Cargo.toml
++++ b/crates/gpui_platform_windows/Cargo.toml
+@@ -22,6 +22,8 @@ windows-manifest = ["dep:embed-resource"]
+ windows-manifest-provided-by-host = []
+ # Without a renderer, the Windows platform can run headless but cannot open windows.
+ d3d11 = ["dep:gpui_renderer_d3d11"]
++# Draw with wgpu: a crate with gpui_renderer_d3d11's interface takes its name (src/gpui_platform_windows.rs).
++wgpu = ["d3d11", "dep:gpui_renderer_windows_wgpu"]
+ bench-support = ["gpui/bench-support", "headless-renderer", "gpui_renderer_d3d11?/bench-support"]
+ test-support = ["gpui/test-support", "headless-renderer", "gpui_renderer_d3d11?/test-support"]
+ headless-renderer = ["gpui/headless-renderer", "gpui_renderer_d3d11?/headless-renderer"]
+@@ -37,6 +39,7 @@ dunce.workspace = true
+ futures.workspace = true
+ gpui.workspace = true
+ gpui_renderer_d3d11 = { workspace = true, optional = true }
++gpui_renderer_windows_wgpu = { path = "../../../../GPUI-FAST/windows-renderer", optional = true }
+ gpui_util.workspace = true
+ image.workspace = true
+ itertools.workspace = true
+diff --git a/crates/gpui_platform_windows/src/gpui_platform_windows.rs b/crates/gpui_platform_windows/src/gpui_platform_windows.rs
+index 838a16a..c28f2ff 100644
+--- a/crates/gpui_platform_windows/src/gpui_platform_windows.rs
++++ b/crates/gpui_platform_windows/src/gpui_platform_windows.rs
+@@ -1,5 +1,8 @@
+ #![cfg(target_os = "windows")]
+ 
++#[cfg(feature = "wgpu")]
++extern crate gpui_renderer_windows_wgpu as gpui_renderer_d3d11;
++
+ mod clipboard;
+ mod destination_list;
+ mod dialog;
+diff --git a/crates/gpui_renderer_wgpu/src/fast/dynamic_textures.rs b/crates/gpui_renderer_wgpu/src/fast/dynamic_textures.rs
+index 6f9b082..a9ffeb4 100644
+--- a/crates/gpui_renderer_wgpu/src/fast/dynamic_textures.rs
++++ b/crates/gpui_renderer_wgpu/src/fast/dynamic_textures.rs
+@@ -1108,6 +1108,13 @@ impl WgpuDynamicTexture {
+         Ok(result)
+     }
+ 
++    /// Shows another view of the creating context's device from the next frame on, as a
++    /// producer with its own swap chain of textures does. The view must have the size
++    /// and format of this texture.
++    pub fn set_view(&self, view: wgpu::TextureView) {
++        self.context.fast_dynamic_textures.insert_view(self.texture.id(), view);
++    }
++
+     /// Paints with the window's current clipping, opacity and painter order.
+     /// Call during paint in a window using the creating context.
+     pub fn paint(&self, window: &mut Window, bounds: Bounds<Pixels>) -> Result<()> {

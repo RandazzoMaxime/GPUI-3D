@@ -61,3 +61,7 @@ anti-aliased lines (CC0, https://madebyevan.com/shaders/grid/).
 The depth of field in demos/postfx/src/effects.wgsl follows the method Dennis
 Gustafsson describes in "Bokeh depth of field in a single pass"
 (https://blog.voxagon.se/2018/05/04/bokeh-depth-of-field-in-single-pass.html).
+
+tools/gpui-fast.patch changes GPUI Fast (https://github.com/longbridge/gpui-fast) and is
+licensed under Apache-2.0, as GPUI Fast is. GPUI Fast itself is fetched by
+tools/gpui-fast.sh and is not part of this repository.
