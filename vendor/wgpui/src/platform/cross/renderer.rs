@@ -272,6 +272,8 @@ struct WgpuPipelines {
     quads_pipeline: wgpu::RenderPipeline,
     shadows_pipeline: wgpu::RenderPipeline,
     backdrop_filters_pipeline: wgpu::RenderPipeline,
+    /// GPUI-3D: shrink, blur along x, blur along y. See `backdrop_blur.wgsl`.
+    backdrop_small_pipelines: [wgpu::RenderPipeline; 3],
     underlines_pipeline: wgpu::RenderPipeline,
     mono_sprites_pipeline: wgpu::RenderPipeline,
     poly_sprites_pipeline: wgpu::RenderPipeline,
@@ -832,6 +834,39 @@ impl WgpuPipelines {
                     cache: None,
                 },
             ),
+
+            backdrop_small_pipelines: [
+                ("vs_backdrop_shrink", "fs_backdrop_shrink", wgpu::PrimitiveTopology::TriangleList),
+                ("vs_backdrop_spread", "fs_backdrop_spread_x", wgpu::PrimitiveTopology::TriangleStrip),
+                ("vs_backdrop_spread", "fs_backdrop_spread_y", wgpu::PrimitiveTopology::TriangleStrip),
+            ]
+            .map(|(vertex, fragment, topology)| {
+                context.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(fragment),
+                    layout: Some(&backdrop_filters_pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &backdrop_filter_shader,
+                        entry_point: Some(vertex),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        buffers: &[],
+                    },
+                    primitive: wgpu::PrimitiveState { topology, ..Default::default() },
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &backdrop_filter_shader,
+                        entry_point: Some(fragment),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: surface_configuration.format,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            }),
 
             backdrop_filters_pipeline: context.device.create_render_pipeline(
                 &wgpu::RenderPipelineDescriptor {
@@ -1730,6 +1765,11 @@ impl FrameTexture {
     }
 }
 
+/// GPUI-3D: whether a blur is wide enough to hide that it was made at a quarter of the size.
+fn blurs_wide(filter: &BackdropFilter) -> bool {
+    filter.blur_radius.0 >= 8.0
+}
+
 /// Where content is painted with these filter groups open: the innermost
 /// group that has a texture, or the frame itself.
 fn paint_target<'a>(
@@ -1781,6 +1821,8 @@ pub struct WgpuRenderer {
     /// cannot read the texture it paints into. Made by the first frame that
     /// has one.
     backdrop: Option<FrameTexture>,
+    /// GPUI-3D: two frames a quarter of the size, for wide blurs.
+    backdrop_small: Option<[wgpu::TextureView; 2]>,
     /// What content-filter groups (`with_filter_layer`) paint into, so that
     /// each is filtered and composited as a unit. Indexed by nesting depth, up
     /// to `MAX_FILTER_DEPTH`; made by the first frame that nests that deep.
@@ -2376,6 +2418,7 @@ impl WgpuRenderer {
             pending_frame_captures: Vec::new(),
             texture_exports: Default::default(),
             backdrop: None,
+            backdrop_small: None,
             filter_groups: Vec::new(),
             filter_sampler,
             slab_registry: SlabRegistry::new(),
@@ -3162,6 +3205,15 @@ impl WgpuRenderer {
         };
         if self.backdrop.is_none() && !scene.backdrop_filters.is_empty() {
             self.backdrop = Some(new_texture("backdrop"));
+        }
+        if self.backdrop_small.is_none() && scene.backdrop_filters.iter().any(blurs_wide) {
+            let mut small = self.surface_configuration.clone();
+            small.width = small.width.div_ceil(4);
+            small.height = small.height.div_ceil(4);
+            self.backdrop_small = Some(
+                ["backdrop_small_a", "backdrop_small_b"]
+                    .map(|label| FrameTexture::new(&self.context.device, &small, label).view),
+            );
         }
         let mut depth = 0usize;
         for boundary in &scene.filter_boundaries {
@@ -4177,7 +4229,44 @@ impl WgpuRenderer {
                             &self.filter_groups,
                             &filter_stack,
                         );
-                        if let Some(backdrop) = &self.backdrop {
+                        // GPUI-3D: three small passes instead of a copy and hundreds of reads.
+                        let small = self.backdrop_small.as_ref().filter(|_| backdrop_filters.iter().all(blurs_wide));
+                        let small_source = small.map(|[a, b]| {
+                            let first = backdrop_filters_first_instance;
+                            let steps = [
+                                (&target.view, a, 0..3, 0..1),
+                                (a, b, 0..4, first..first + count),
+                                (b, a, 0..4, first..first + count),
+                            ];
+                            for (pipeline, (source, into, vertices, instances)) in
+                                self.pipelines.backdrop_small_pipelines.iter().zip(steps)
+                            {
+                                let source = self.filter_source_bind_group(source);
+                                let mut pass = command_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                    label: Some("backdrop_small"),
+                                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                        view: into,
+                                        ops: wgpu::Operations {
+                                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                            store: wgpu::StoreOp::Store,
+                                        },
+                                        resolve_target: None,
+                                        depth_slice: None,
+                                    })],
+                                    depth_stencil_attachment: None,
+                                    timestamp_writes: None,
+                                    occlusion_query_set: None,
+                                    multiview_mask: None,
+                                });
+                                pass.set_pipeline(pipeline);
+                                pass.set_bind_group(0, &self.pipelines.globals_bind_group, &[]);
+                                pass.set_bind_group(1, &backdrop_filters_bind_group, &[]);
+                                pass.set_bind_group(2, &source, &[]);
+                                pass.draw(vertices, instances);
+                            }
+                            self.filter_source_bind_group(a)
+                        });
+                        if let (None, Some(backdrop)) = (small, &self.backdrop) {
                             command_encoder.copy_texture_to_texture(
                                 target.texture.as_image_copy(),
                                 backdrop.texture.as_image_copy(),
@@ -4221,7 +4310,7 @@ impl WgpuRenderer {
                         pass.set_pipeline(&self.pipelines.backdrop_filters_pipeline);
                         pass.set_bind_group(0, &self.pipelines.globals_bind_group, &[]);
                         pass.set_bind_group(1, &backdrop_filters_bind_group, &[]);
-                        pass.set_bind_group(2, backdrop_texture_bind_group.as_ref(), &[]);
+                        pass.set_bind_group(2, small_source.as_ref().or(backdrop_texture_bind_group.as_ref()), &[]);
                         pass.draw(
                             0..4,
                             backdrop_filters_first_instance..backdrop_filters_first_instance + count,
@@ -4877,6 +4966,7 @@ impl WgpuRenderer {
             "persistent_framebuffer",
         );
         self.backdrop = None;
+        self.backdrop_small = None;
         self.filter_groups.clear();
 
         // Layer textures (#96) are sized to their layer's buffer extent, not

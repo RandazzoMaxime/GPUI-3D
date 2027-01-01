@@ -115,12 +115,6 @@ fn window_size() -> (f32, f32) {
     std::env::var("GPUI3D_SIZE").ok().and_then(parse).unwrap_or((1280., 800.))
 }
 
-/// Whether `GPUI_3D_FEATURES` (comma-separated) names `feature`. Known: `glass`, panels
-/// that blur the 3D behind them.
-pub(crate) fn preview(feature: &str) -> bool {
-    std::env::var("GPUI_3D_FEATURES").is_ok_and(|list| list.split(',').any(|name| name.trim() == feature))
-}
-
 /// The API the UI and the engine share, for display.
 fn api_name(surface: &Surface) -> String {
     #[cfg(feature = "wgpu")]

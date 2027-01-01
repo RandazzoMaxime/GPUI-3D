@@ -34,6 +34,7 @@ Every change is marked `GPUI-3D` in the source.
 | `src/platform/cross/render_context.rs` | Features no UI shader uses are optional on phones and native builds; `GPUI_BASELINE_LIMITS` |
 | `src/platform/cross/renderer.rs`, `src/frame_dump.rs` | `GPUI_FRAME_DUMP`; the layer of a native Metal surface |
 | `src/platform/cross/renderer.rs`, `shaders/slab_transform.wgsl` | Text uses 4 bind groups, not 5: most phones stop at 4 |
+| `src/platform/cross/renderer.rs`, `shaders/backdrop_blur.wgsl` | A wide `backdrop_blur` (radius 8 and up) is made on a frame a quarter of the size, in three passes |
 | `src/platform/cross/{mobile,touch}.rs`, `build.rs` | Phones: touch, safe area, no desktop services |
 | `src/platform/cross/{platform,window}.rs`, `src/platform.rs`, `src/window.rs` | Where those are called; a phone's window is its whole screen |
 

@@ -85,8 +85,9 @@ let viewport = cx.new(|cx| Viewport::new(&Engine::new::<MyEngine>("Mine"), windo
 div().size_full().flex().child(sidebar).child(div().flex_1().child(self.viewport.clone()))
 ```
 
-**Controls.** Declare values with `Renderer::sliders`; the viewport shows them. To drive them
-from your own UI, add `.without_sliders()` and call `viewport.read(cx).set_param(0, 0.5)`.
+**Controls.** Declare values with `Renderer::sliders`; the viewport shows them in a
+glass panel to drag anywhere in the window. To drive them from your own UI, add
+`.without_sliders()` and call `viewport.read(cx).set_param(0, 0.5)`.
 
 ## Going native
 

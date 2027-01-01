@@ -93,6 +93,85 @@ fn vs_backdrop_filter(@builtin(vertex_index) vertex_id: u32, @builtin(instance_i
     return BackdropFilterVarying(position, instance_id, clip_distances);
 }
 
+// --- GPUI-3D: a wide blur, in three passes over a frame a quarter of the size ---------------
+// Shrink, blur along x, blur along y. `fs_backdrop_filter` then only enlarges the result. The
+// loop it replaces reads 625 pixels for each pixel drawn at a radius of 16, and 2401 at 32.
+const SHRINK: f32 = 4.0;
+
+// What the small frame covers, in pixels of the whole one: its size is rounded up.
+fn small_extent() -> vec2<f32> {
+    return ceil(globals.viewport_size / SHRINK) * SHRINK;
+}
+
+@vertex
+fn vs_backdrop_shrink(@builtin(vertex_index) vertex_id: u32) -> @builtin(position) vec4<f32> {
+    let corner = vec2<f32>(f32((vertex_id << 1u) & 2u), f32(vertex_id & 2u));
+    return vec4<f32>(corner * 2.0 - 1.0, 0.0, 1.0);
+}
+
+// The mean of 4 x 4 pixels: four samples, each between four of them.
+@fragment
+fn fs_backdrop_shrink(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    let center = position.xy * SHRINK;
+    var sum = vec4<f32>(0.0);
+    sum += textureSampleLevel(backdrop_texture, backdrop_sampler, (center + vec2<f32>(-1.0, -1.0)) / globals.viewport_size, 0.0);
+    sum += textureSampleLevel(backdrop_texture, backdrop_sampler, (center + vec2<f32>(1.0, -1.0)) / globals.viewport_size, 0.0);
+    sum += textureSampleLevel(backdrop_texture, backdrop_sampler, (center + vec2<f32>(-1.0, 1.0)) / globals.viewport_size, 0.0);
+    sum += textureSampleLevel(backdrop_texture, backdrop_sampler, (center + vec2<f32>(1.0, 1.0)) / globals.viewport_size, 0.0);
+    return sum * 0.25;
+}
+
+struct BackdropSpread {
+    @builtin(position) position: vec4<f32>,
+    // In pixels of the small frame.
+    @location(0) @interpolate(flat) sigma: f32,
+}
+
+@vertex
+fn vs_backdrop_spread(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> BackdropSpread {
+    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
+    let backdrop_filter = b_backdrop_filters[instance_id];
+    let sigma = backdrop_filter.blur_radius / 2.0;
+    // The second pass and the enlarging read past the edges of the element.
+    let margin = sigma * 3.0 + 2.0 * SHRINK;
+    let pixel = backdrop_filter.bounds.origin - margin + unit_vertex * (backdrop_filter.bounds.size + 2.0 * margin);
+    let device = pixel / small_extent() * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0);
+    // Shrinking and enlarging already blur by about a quarter of a small pixel squared.
+    let small = sigma / SHRINK;
+    return BackdropSpread(vec4<f32>(device, 0.0, 1.0), sqrt(max(small * small - 0.25, 0.25)));
+}
+
+fn spread(position: vec2<f32>, axis: vec2<f32>, sigma: f32) -> vec4<f32> {
+    let size = small_extent() / SHRINK;
+    let reach = i32(ceil(sigma * 3.0));
+    var sum = textureSampleLevel(backdrop_texture, backdrop_sampler, position / size, 0.0);
+    var total = 1.0;
+    // Two pixels per sample: linear filtering weighs them when it falls between both.
+    var i = 1;
+    loop {
+        if i > reach { break; }
+        let near = f32(i);
+        let a = exp(-near * near / (2.0 * sigma * sigma));
+        let b = exp(-(near + 1.0) * (near + 1.0) / (2.0 * sigma * sigma));
+        let offset = axis * (near + b / (a + b));
+        sum += textureSampleLevel(backdrop_texture, backdrop_sampler, (position + offset) / size, 0.0) * (a + b);
+        sum += textureSampleLevel(backdrop_texture, backdrop_sampler, (position - offset) / size, 0.0) * (a + b);
+        total += 2.0 * (a + b);
+        i += 2;
+    }
+    return sum / total;
+}
+
+@fragment
+fn fs_backdrop_spread_x(input: BackdropSpread) -> @location(0) vec4<f32> {
+    return spread(input.position.xy, vec2<f32>(1.0, 0.0), input.sigma);
+}
+
+@fragment
+fn fs_backdrop_spread_y(input: BackdropSpread) -> @location(0) vec4<f32> {
+    return spread(input.position.xy, vec2<f32>(0.0, 1.0), input.sigma);
+}
+
 @fragment
 fn fs_backdrop_filter(input: BackdropFilterVarying) -> @location(0) vec4<f32> {
     let clip_inside = !any(input.clip_distances < vec4<f32>(0.0));
@@ -107,8 +186,10 @@ fn fs_backdrop_filter(input: BackdropFilterVarying) -> @location(0) vec4<f32> {
 
     let blur_radius = backdrop_filter.blur_radius;
 
-    // Skip blur sampling if radius is very small
-    if blur_radius < 0.5 {
+    // GPUI-3D: a small source is blurred already.
+    if f32(textureDimensions(backdrop_texture).x) * 2.0 < globals.viewport_size.x {
+        blurred_color = textureSampleLevel(backdrop_texture, backdrop_sampler, pixel_position / small_extent(), 0.0);
+    } else if blur_radius < 0.5 { // Skip blur sampling if radius is very small
         let uv = pixel_position / globals.viewport_size;
         blurred_color = textureSampleLevel(backdrop_texture, backdrop_sampler, uv, 0.0);
     } else {

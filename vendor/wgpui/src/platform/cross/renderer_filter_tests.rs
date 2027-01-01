@@ -69,6 +69,22 @@ fn a_backdrop_blur_mixes_what_is_behind_it_and_stays_under_later_content(cx: &mu
     assert_eq!(on_top, BLUE, "content painted after the blur is missing");
 }
 
+/// GPUI-3D: a wide blur is made on a small frame. It must still be the Gaussian asked for, in
+/// the right place: a radius of 16 is a standard deviation of 8 pixels.
+#[gpui::test]
+fn a_wide_backdrop_blur_is_still_a_gaussian(cx: &mut TestAppContext) {
+    let scene = |root: Div| root.child(square(41., 43., 120.).backdrop_blur(px(16.)));
+    let points = [(84., 90.), (92., 91.), (96., 92.), (100., 93.), (104., 94.), (108., 95.), (116., 96.), (100., 20.)];
+    let Some(colors) = colors(cx, scene, points) else { return };
+    // How much white lies within the bell curve, at each distance from the red edge.
+    let expected = [0.023, 0.159, 0.309, 0.5, 0.691, 0.841, 0.977];
+    for ((x, _), (color, share)) in points.iter().zip(colors.iter().zip(expected)) {
+        let green = f32::from(color[1]) / 255.0;
+        assert!((green - share).abs() < 0.03, "at x = {x}: {green:.3} instead of {share}");
+    }
+    assert_eq!(colors[7], [255; 3], "outside the element, the edge stays sharp");
+}
+
 #[gpui::test]
 fn a_blurred_element_is_drawn_softened_and_under_later_content(cx: &mut TestAppContext) {
     let scene = |root: Div| {

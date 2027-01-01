@@ -40,17 +40,25 @@ alive "back on screen"
 picture resumed
 
 # Along the Swirl slider, on the emulator's 320 x 640 screen.
-adb shell input swipe 160 293 280 293 600
+adb shell input swipe 196 345 280 345 600
 sleep 3
 alive "after a drag"
 picture dragged
+# The whole panel, by its title, and past the corner: it must stop at the edge.
+adb shell input swipe 200 198 0 639 600
+sleep 3
+alive "after moving the panel"
+picture moved
 
 adb logcat -d -s gpui3d | grep -v "wgpu_hal" | tail -40
 cargo run -q -p gpui3d-check -- picture frames/android-start.png
 cargo run -q -p gpui3d-check -- picture frames/android-resumed.png
 cargo run -q -p gpui3d-check -- picture frames/android-dragged.png
 cargo run -q -p gpui3d-check -- diff frames/android-start.png frames/android-resumed.png
-if cargo run -q -p gpui3d-check -- diff frames/android-start.png frames/android-dragged.png; then
-    echo "the finger moved nothing" >&2
-    exit 1
-fi
+for step in "start dragged" "dragged moved"; do
+    read -r before after <<< "$step"
+    if cargo run -q -p gpui3d-check -- diff "frames/android-$before.png" "frames/android-$after.png"; then
+        echo "the finger moved nothing: $step" >&2
+        exit 1
+    fi
+done
