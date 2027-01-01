@@ -70,8 +70,8 @@ struct QuadVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) @interpolate(flat) border_color: vec4<f32>,
     @location(1) @interpolate(flat) quad_id: u32,
-    // TODO: use `clip_distance` once Naga supports it
-    @location(2) clip_distances: vec4<f32>,
+    // Solid, square and borderless: the fragment needs no storage read.
+    @location(2) @interpolate(flat) plain_solid: u32,
     @location(3) @interpolate(flat) background_solid: vec4<f32>,
     @location(4) @interpolate(flat) background_color0: vec4<f32>,
     @location(5) @interpolate(flat) background_color1: vec4<f32>,
@@ -454,13 +454,19 @@ fn over(below: vec4<f32>, above: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(color, alpha);
 }
 
+// GPUI-3D: the geometry stops at the content mask, so no fragment is shaded then thrown away.
+fn to_clipped_device_position(unit_vertex: vec2<f32>, bounds: Bounds, mask: Bounds) -> vec4<f32> {
+    let corner = unit_vertex * vec2<f32>(bounds.size) + bounds.origin;
+    return to_device_position_impl(min(max(corner, mask.origin), mask.origin + mask.size));
+}
+
 @vertex
 fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> QuadVarying {
     let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
     let quad = b_quads[instance_id];
 
     var out = QuadVarying();
-    out.position = to_device_position(unit_vertex, quad.bounds);
+    out.position = to_clipped_device_position(unit_vertex, quad.bounds, quad.content_mask);
 
     let gradient = prepare_gradient_color(
         quad.background.tag,
@@ -475,15 +481,18 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
     out.background_color1 = gradient.color1;
     out.border_color = hsla_to_rgba(quad.border_color);
     out.quad_id = instance_id;
-    out.clip_distances = distance_from_clip_rect(unit_vertex, quad.bounds, quad.content_mask);
+    let r = quad.corner_radii;
+    let w = quad.border_widths;
+    out.plain_solid = u32(quad.background.tag == 0u
+        && all(vec4<f32>(r.top_left, r.top_right, r.bottom_right, r.bottom_left) == vec4<f32>(0.0))
+        && all(vec4<f32>(w.top, w.right, w.bottom, w.left) == vec4<f32>(0.0)));
     return out;
 }
 
 @fragment
 fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
-    // Alpha clip first, since we don't have `clip_distance`.
-    if any(input.clip_distances < vec4<f32>(0.0)) {
-        return vec4<f32>(0.0);
+    if input.plain_solid != 0u {
+        return blend_color(input.background_solid, 1.0);
     }
 
     let quad = b_quads[input.quad_id];
