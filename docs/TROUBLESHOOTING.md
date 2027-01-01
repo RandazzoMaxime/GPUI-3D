@@ -8,7 +8,7 @@
 | The same, but the GPU works elsewhere | Look at `VK_ICD_FILENAMES` and `VK_DRIVER_FILES`: a stale path there hides every Vulkan driver. Unset them. |
 | `build this variant alone` | Two variants were built together, and Cargo merged their features. Use `cargo run -p gpui-vulkan`, not `--workspace`. |
 | `no GPU for this API` with Direct3D 12 | A machine with no GPU: `GPUI_D3D12_WARP=1` accepts Windows' software renderer. |
-| `cannot find -lxkbcommon`, `fontconfig` or `wayland` on Linux | `sudo apt install libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxkbcommon-dev` |
+| `cannot find -lxkbcommon`, `fontconfig` or `wayland` on Linux | `sudo apt install libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-dev` |
 | Two versions of `wgpu` in one build, types that do not match | Use `gpui3d_shell::wgpu` and `gpui3d_shell::gpui` instead of your own dependencies. |
 
 ## It draws wrong

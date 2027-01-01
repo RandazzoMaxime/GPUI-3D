@@ -8,7 +8,7 @@ runs:
         sudo apt-get update -q
         sudo apt-get install -y -q --no-install-recommends \
           libasound2-dev libfontconfig-dev libwayland-dev libx11-dev libx11-xcb-dev libxcb1-dev \
-          libxkbcommon-dev libxkbcommon-x11-0 libxi6 libxcursor1 libxrandr2 \
+          libxkbcommon-dev libxkbcommon-x11-dev libxi6 libxcursor1 libxrandr2 \
           mesa-vulkan-drivers libvulkan1 xvfb
         # Every installed driver is tried otherwise, and some fail without their hardware.
         echo "VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)" >> "$GITHUB_ENV"
