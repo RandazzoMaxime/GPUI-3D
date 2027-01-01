@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["native-gpu", "shell", "demos/*", "tools/check", "GPUI-WGPU", "GPUI-METAL", "GPUI-VULKAN", "GPUI-DX12", "GPUI-OPENGL"]
-exclude = ["templates", "vendor/wgpui"]
+exclude = ["templates", "vendor/wgpui", "GPUI-FAST"]
 
 # Kit à copier, pas des crates à publier.
 [workspace.package]
