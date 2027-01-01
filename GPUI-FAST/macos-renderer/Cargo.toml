@@ -1,0 +1,16 @@
+[package]
+name = "gpui_renderer_macos_wgpu"
+version = "0.2.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "GPUI Fast's macOS renderer interface, drawn with its wgpu renderer."
+
+[target.'cfg(target_os = "macos")'.dependencies]
+anyhow = "1"
+gpui = { path = "../../vendor/gpui-fast/crates/gpui", default-features = false }
+gpui_renderer_wgpu = { path = "../../vendor/gpui-fast/crates/gpui_renderer_wgpu" }
+log = "0.4"
+objc2 = "0.6"
+objc2-quartz-core = { version = "=0.3.2", default-features = false, features = ["std", "CALayer", "CAMetalLayer", "objc2-metal"] }
+raw-window-handle = "0.6"

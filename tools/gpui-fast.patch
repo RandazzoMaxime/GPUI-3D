@@ -1,0 +1,124 @@
+Changes to GPUI Fast (https://github.com/longbridge/gpui-fast) at the commit tools/gpui-fast.sh pins.
+Licensed under Apache-2.0, as GPUI Fast is.
+
+diff --git a/crates/gpui_platform_macos/Cargo.toml b/crates/gpui_platform_macos/Cargo.toml
+index 6d47637..c2bf6a4 100644
+--- a/crates/gpui_platform_macos/Cargo.toml
++++ b/crates/gpui_platform_macos/Cargo.toml
+@@ -22,6 +22,8 @@ test-support = ["gpui/test-support", "headless-renderer", "gpui_platform_apple/t
+ headless-renderer = ["gpui/headless-renderer", "gpui_platform_apple/headless-renderer"]
+ runtime_shaders = ["gpui_platform_apple/runtime_shaders"]
+ font-kit = ["gpui_platform_apple/font-kit"]
++# Draw with wgpu: a crate with the Metal renderer's interface takes its place.
++wgpu = ["dep:gpui_renderer_macos_wgpu"]
+ 
+ [dependencies]
+ gpui.workspace = true
+@@ -39,6 +41,7 @@ dispatch2 = { workspace = true, features = ["block2", "objc2"] }
+ foreign-types.workspace = true
+ futures.workspace = true
+ gpui_platform_apple.workspace = true
++gpui_renderer_macos_wgpu = { path = "../../../../GPUI-FAST/macos-renderer", optional = true }
+ gpui_util.workspace = true
+ image.workspace = true
+ itertools.workspace = true
+diff --git a/crates/gpui_platform_macos/src/gpui_platform_macos.rs b/crates/gpui_platform_macos/src/gpui_platform_macos.rs
+index 6cc9984..d3a6796 100644
+--- a/crates/gpui_platform_macos/src/gpui_platform_macos.rs
++++ b/crates/gpui_platform_macos/src/gpui_platform_macos.rs
+@@ -13,7 +13,10 @@ mod pasteboard;
+ mod quick_look;
+ mod system_notifications;
+ 
++#[cfg(not(feature = "wgpu"))]
+ use gpui_platform_apple::metal_renderer as renderer;
++#[cfg(feature = "wgpu")]
++use gpui_renderer_macos_wgpu as renderer;
+ 
+ /// The CoreText text system, for code that needs one without a [`MacPlatform`], which can only
+ /// be created on the main thread.
+diff --git a/crates/gpui_platform_macos/src/window.rs b/crates/gpui_platform_macos/src/window.rs
+index 60ff6c1..815b248 100644
+--- a/crates/gpui_platform_macos/src/window.rs
++++ b/crates/gpui_platform_macos/src/window.rs
+@@ -1316,6 +1316,12 @@ impl MacWindow {
+             native_view,
+             setLayerContentsPlacement: NSViewLayerContentsPlacement::TopLeft
+             ];
++            #[cfg(feature = "wgpu")]
++            {
++                let mut lock = window.0.lock();
++                let drawable = lock.content_size().to_device_pixels(lock.scale_factor());
++                lock.renderer.attach(native_view as *mut std::ffi::c_void, drawable)?;
++            }
+ 
+             let native_view: *mut AnyObject = msg_send![native_view, autorelease];
+             let _: () = msg_send![content_view, addSubview: native_view];
+diff --git a/crates/gpui_platform_windows/Cargo.toml b/crates/gpui_platform_windows/Cargo.toml
+index e9a74d7..599a1a0 100644
+--- a/crates/gpui_platform_windows/Cargo.toml
++++ b/crates/gpui_platform_windows/Cargo.toml
+@@ -22,6 +22,8 @@ windows-manifest = ["dep:embed-resource"]
+ windows-manifest-provided-by-host = []
+ # Without a renderer, the Windows platform can run headless but cannot open windows.
+ d3d11 = ["dep:gpui_renderer_d3d11"]
++# Draw with wgpu: a crate with gpui_renderer_d3d11's interface takes its name (src/gpui_platform_windows.rs).
++wgpu = ["d3d11", "dep:gpui_renderer_windows_wgpu"]
+ bench-support = ["gpui/bench-support", "headless-renderer", "gpui_renderer_d3d11?/bench-support"]
+ test-support = ["gpui/test-support", "headless-renderer", "gpui_renderer_d3d11?/test-support"]
+ headless-renderer = ["gpui/headless-renderer", "gpui_renderer_d3d11?/headless-renderer"]
+@@ -37,6 +39,7 @@ dunce.workspace = true
+ futures.workspace = true
+ gpui.workspace = true
+ gpui_renderer_d3d11 = { workspace = true, optional = true }
++gpui_renderer_windows_wgpu = { path = "../../../../GPUI-FAST/windows-renderer", optional = true }
+ gpui_util.workspace = true
+ image.workspace = true
+ itertools.workspace = true
+diff --git a/crates/gpui_platform_windows/src/gpui_platform_windows.rs b/crates/gpui_platform_windows/src/gpui_platform_windows.rs
+index 838a16a..c28f2ff 100644
+--- a/crates/gpui_platform_windows/src/gpui_platform_windows.rs
++++ b/crates/gpui_platform_windows/src/gpui_platform_windows.rs
+@@ -1,5 +1,8 @@
+ #![cfg(target_os = "windows")]
+ 
++#[cfg(feature = "wgpu")]
++extern crate gpui_renderer_windows_wgpu as gpui_renderer_d3d11;
++
+ mod clipboard;
+ mod destination_list;
+ mod dialog;
+diff --git a/crates/gpui_renderer_wgpu/src/fast/dynamic_textures.rs b/crates/gpui_renderer_wgpu/src/fast/dynamic_textures.rs
+index 6f9b082..a9ffeb4 100644
+--- a/crates/gpui_renderer_wgpu/src/fast/dynamic_textures.rs
++++ b/crates/gpui_renderer_wgpu/src/fast/dynamic_textures.rs
+@@ -1108,6 +1108,13 @@ impl WgpuDynamicTexture {
+         Ok(result)
+     }
+ 
++    /// Shows another view of the creating context's device from the next frame on, as a
++    /// producer with its own swap chain of textures does. The view must have the size
++    /// and format of this texture.
++    pub fn set_view(&self, view: wgpu::TextureView) {
++        self.context.fast_dynamic_textures.insert_view(self.texture.id(), view);
++    }
++
+     /// Paints with the window's current clipping, opacity and painter order.
+     /// Call during paint in a window using the creating context.
+     pub fn paint(&self, window: &mut Window, bounds: Bounds<Pixels>) -> Result<()> {
+diff --git a/crates/gpui_renderer_wgpu/src/wgpu_context.rs b/crates/gpui_renderer_wgpu/src/wgpu_context.rs
+index 5ee2aaf..9a25b04 100644
+--- a/crates/gpui_renderer_wgpu/src/wgpu_context.rs
++++ b/crates/gpui_renderer_wgpu/src/wgpu_context.rs
+@@ -486,7 +486,10 @@ impl WgpuContext {
+ 
+     #[cfg(not(target_family = "wasm"))]
+     pub fn instance(display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>) -> wgpu::Instance {
+-        Self::instance_with_backends(display, wgpu::Backends::VULKAN | wgpu::Backends::GL)
++        Self::instance_with_backends(
++            display,
++            wgpu::Backends::VULKAN | wgpu::Backends::GL | wgpu::Backends::METAL,
++        )
+     }
+ 
+     #[cfg(not(target_family = "wasm"))]

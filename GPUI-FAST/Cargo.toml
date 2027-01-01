@@ -1,0 +1,47 @@
+# Its own workspace: GPUI Fast and the repository's GPUI both define a crate named `gpui`.
+# Run tools/gpui-fast.sh first.
+[workspace]
+members = ["macos-renderer", "windows-renderer"]
+
+[package]
+name = "gpui-fast"
+version = "0.2.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# The same name as the repository's shell, so that GPUI-WGPU's engine builds unchanged.
+[lib]
+name = "gpui3d_shell"
+path = "src/lib.rs"
+
+[[bin]]
+name = "gpui-fast"
+path = "../GPUI-WGPU/src/main.rs"
+
+[dependencies]
+async-channel = "2"
+bytemuck = { version = "1", features = ["derive"] }
+env_logger = "0.11"
+glam = "0.30"
+gpui = { path = "../vendor/gpui-fast/crates/gpui" }
+gpui_platform = { path = "../vendor/gpui-fast/crates/gpui_platform", features = ["wayland", "x11"] }
+gpui_renderer_wgpu = { path = "../vendor/gpui-fast/crates/gpui_renderer_wgpu" }
+log = "0.4"
+wgpu = "31"
+
+# Linux draws with wgpu already; Windows and macOS need the patch's feature.
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui_platform_macos = { path = "../vendor/gpui-fast/crates/gpui_platform_macos", features = ["wgpu", "font-kit"] }
+
+[target.'cfg(windows)'.dependencies]
+gpui_platform_windows = { path = "../vendor/gpui-fast/crates/gpui_platform_windows", features = ["wgpu"] }
+
+# GPUI Fast's own patches.
+[patch.crates-io]
+calloop = { git = "https://github.com/zed-industries/calloop" }
+khronos-egl = { git = "https://github.com/zed-industries/khronos-egl", rev = "42214b36347b108fd9630ca6254b96dde59e04fe" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

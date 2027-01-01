@@ -44,6 +44,22 @@ Take wgpu unless you have a reason not to. The native variants are for an engine
 speaks its API: the interface then draws through that API too, on the same device. Run one at a
 time: `cargo run --release -p gpui-vulkan`.
 
+### GPUI Fast (optional)
+
+[`GPUI-FAST`](GPUI-FAST/src/lib.rs) draws the interface with
+[GPUI Fast](https://github.com/longbridge/gpui-fast) instead of the repository's GPUI, on Windows,
+Linux and macOS. The engine file is `GPUI-WGPU`'s, unchanged, on the interface's wgpu device. It is a
+separate workspace: a script fetches a pinned GPUI Fast and applies
+[a small patch](tools/gpui-fast.patch) (wgpu on Windows and macOS, and swapping a texture's view).
+
+```bash
+bash tools/gpui-fast.sh
+cd GPUI-FAST && cargo run --release
+```
+
+It is the starter cube only: no sliders, gallery or frame dumps. On Windows and macOS, popups stay inside
+their window, and a lost GPU stops the drawing.
+
 ## How it works
 
 - GPUI creates the GPU device and your engine draws on it, into a triple-buffered surface the
@@ -67,6 +83,6 @@ From a fork, by pull request: see [CONTRIBUTING.md](CONTRIBUTING.md). A demo is 
 
 ## License
 
-[0BSD](LICENSE): reuse it for anything, credit welcome and never required. `vendor/wgpui` is
+[MIT](LICENSE): reuse it for anything, keep the copyright notice. `vendor/wgpui` is
 Apache-2.0. The demos [credit](demos/README.md#credits) the shader authors they build on. Details in
 [NOTICE](NOTICE).
