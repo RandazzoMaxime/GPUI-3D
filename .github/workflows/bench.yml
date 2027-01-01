@@ -30,6 +30,7 @@ jobs:
           - { os: windows-2022, system: Windows, apis: dx12 opengl vulkan }
           - { os: macos-15, system: macOS, apis: metal }
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     env:
       GPUI_D3D12_WARP: "1"
       GPUI3D_REQUIRE_GPU: "1"
@@ -68,7 +69,8 @@ jobs:
 
   publish:
     needs: measure
-    if: ${{ !cancelled() }}
+    # Nothing to publish to until Pages is on.
+    if: ${{ !cancelled() && github.event.repository.has_pages }}
     runs-on: ubuntu-24.04
     permissions:
       pages: write

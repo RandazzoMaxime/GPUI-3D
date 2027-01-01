@@ -109,6 +109,10 @@ jobs:
           target/debug/gpui3d-check diff frames/windows-dx12-native.png frames/windows-dx12-wgpu.png
           target/debug/gpui3d-check diff frames/windows-dx12-native.png frames/windows-opengl-native.png
           target/debug/gpui3d-check diff frames/windows-dx12-native.png frames/windows-vulkan-native.png
+      - name: Measure each API
+        timeout-minutes: 5
+        run: |
+          for v in dx12 opengl vulkan; do target/debug/gpui3d-check bench target/debug/gpui-$v.exe $v bench.jsonl; done
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: frames-windows, path: frames }

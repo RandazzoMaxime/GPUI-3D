@@ -19,7 +19,13 @@ pub(crate) struct Shared {
 /// Runs until the window drops its side of `shared`.
 pub(crate) fn spawn<R: Renderer>(surface: Surface, shared: Shared, hz: f64) {
     let run = move || match std::env::var("GPUI3D_BENCH").ok().and_then(|seconds| seconds.parse().ok()) {
-        Some(seconds) => bench::<R>(&surface, &shared, Duration::from_secs_f64(seconds)),
+        Some(seconds) => {
+            let run = || bench::<R>(&surface, &shared, Duration::from_secs_f64(seconds));
+            // The window would outlive the engine, and whoever measures wait for ever.
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err() {
+                std::process::exit(1);
+            }
+        }
         None => draw_loop::<R>(&surface, &shared, hz),
     };
     std::thread::Builder::new().name("render-3d".into()).spawn(run).expect("render-3d thread");

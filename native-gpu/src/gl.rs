@@ -27,7 +27,7 @@ use windows::Win32::Graphics::Gdi::{GetDC, HDC, ReleaseDC};
 use windows::Win32::Graphics::OpenGL::{
     ChoosePixelFormat, DescribePixelFormat, HGLRC, PFD_DOUBLEBUFFER, PFD_DRAW_TO_WINDOW, PFD_SUPPORT_OPENGL,
     PFD_TYPE_RGBA, PIXELFORMATDESCRIPTOR, SetPixelFormat, SwapBuffers, wglCreateContext, wglDeleteContext,
-    wglGetProcAddress, wglMakeCurrent,
+    wglGetCurrentContext, wglGetCurrentDC, wglGetProcAddress, wglMakeCurrent,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryA};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -98,13 +98,16 @@ enum Garbage {
 /// Contexte courant sur le fil appelant tant qu'elle vit.
 struct Section<'a> {
     shared: &'a Shared,
+    /// Ce que le fil avait de courant avant elle.
+    before: (HDC, HGLRC),
     _lock: parking_lot::MutexGuard<'a, ()>,
 }
 
 impl Drop for Section<'_> {
     fn drop(&mut self) {
-        // SAFETY: relâche le contexte rendu courant par `Shared::section`.
-        if let Err(error) = unsafe { wglMakeCurrent(HDC::default(), HGLRC::default()) } {
+        // SAFETY: rend le fil comme `Shared::section` l'a trouvé. Un moteur OpenGL y a son
+        // propre contexte, qu'il ne s'attend pas à perdre en attendant le GPU.
+        if let Err(error) = unsafe { wglMakeCurrent(self.before.0, self.before.1) } {
             log::error!("relâche du contexte OpenGL : {error}");
         }
     }
@@ -113,6 +116,8 @@ impl Drop for Section<'_> {
 impl Shared {
     fn section(&self, dc: HDC) -> Section<'_> {
         let lock = self.section.lock();
+        // SAFETY: lectures sans condition.
+        let before = unsafe { (wglGetCurrentDC(), wglGetCurrentContext()) };
         // SAFETY: contexte libre (verrou tenu), `dc` au format de pixel du contexte.
         unsafe { wglMakeCurrent(dc, self.context) }.expect("contexte OpenGL courant");
         let garbage = std::mem::take(&mut self.pending.lock().garbage);
@@ -127,7 +132,7 @@ impl Shared {
                 }
             }
         }
-        Section { shared: self, _lock: lock }
+        Section { shared: self, before, _lock: lock }
     }
 
     /// Exécute les écritures en attente (contexte courant).
