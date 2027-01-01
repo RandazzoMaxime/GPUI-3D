@@ -54,7 +54,7 @@ separate workspace: a script fetches a pinned GPUI Fast and applies
 
 ```bash
 bash tools/gpui-fast.sh
-cargo run --release --manifest-path GPUI-FAST/Cargo.toml
+cd GPUI-FAST && cargo run --release
 ```
 
 It is the starter cube only: no sliders, gallery or frame dumps. On Windows, popups stay inside

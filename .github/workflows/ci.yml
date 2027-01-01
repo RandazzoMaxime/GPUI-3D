@@ -132,7 +132,7 @@ jobs:
         with: { workspaces: GPUI-FAST }
       - run: bash tools/gpui-fast.sh
         shell: bash
-      - run: cargo build --manifest-path GPUI-FAST/Cargo.toml --locked
+      - run: cd GPUI-FAST && cargo build --locked
 
   macos:
     runs-on: macos-15

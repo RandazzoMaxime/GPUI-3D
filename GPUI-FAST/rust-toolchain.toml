@@ -1,0 +1,4 @@
+# GPUI Fast uses library features newer than the toolchain the rest of the repository pins.
+[toolchain]
+channel = "1.100.0"
+components = ["rustfmt", "clippy"]
