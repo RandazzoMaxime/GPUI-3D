@@ -106,3 +106,19 @@ index 6f9b082..a9ffeb4 100644
      /// Paints with the window's current clipping, opacity and painter order.
      /// Call during paint in a window using the creating context.
      pub fn paint(&self, window: &mut Window, bounds: Bounds<Pixels>) -> Result<()> {
+diff --git a/crates/gpui_renderer_wgpu/src/wgpu_context.rs b/crates/gpui_renderer_wgpu/src/wgpu_context.rs
+index 5ee2aaf..9a25b04 100644
+--- a/crates/gpui_renderer_wgpu/src/wgpu_context.rs
++++ b/crates/gpui_renderer_wgpu/src/wgpu_context.rs
+@@ -486,7 +486,10 @@ impl WgpuContext {
+ 
+     #[cfg(not(target_family = "wasm"))]
+     pub fn instance(display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>) -> wgpu::Instance {
+-        Self::instance_with_backends(display, wgpu::Backends::VULKAN | wgpu::Backends::GL)
++        Self::instance_with_backends(
++            display,
++            wgpu::Backends::VULKAN | wgpu::Backends::GL | wgpu::Backends::METAL,
++        )
+     }
+ 
+     #[cfg(not(target_family = "wasm"))]
