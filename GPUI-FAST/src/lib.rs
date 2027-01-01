@@ -7,8 +7,8 @@ mod camera;
 #[path = "../../shell/src/cube.rs"]
 mod cube;
 
-#[cfg(not(any(windows, target_os = "linux")))]
-compile_error!("GPUI Fast draws with wgpu on Windows and Linux only");
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+compile_error!("GPUI Fast draws with wgpu on Windows, Linux and macOS only");
 
 use std::cell::RefCell;
 use std::rc::Rc;

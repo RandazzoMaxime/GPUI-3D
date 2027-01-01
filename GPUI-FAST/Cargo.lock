@@ -1851,6 +1851,7 @@ dependencies = [
  "glam",
  "gpui",
  "gpui_platform",
+ "gpui_platform_macos",
  "gpui_platform_windows",
  "gpui_renderer_wgpu",
  "log",
@@ -2022,6 +2023,7 @@ dependencies = [
  "futures",
  "gpui",
  "gpui_platform_apple",
+ "gpui_renderer_macos_wgpu",
  "gpui_scheduler",
  "gpui_util",
  "image",
@@ -2123,6 +2125,19 @@ dependencies = [
  "parking_lot",
  "windows 0.62.2",
  "windows-core 0.62.2",
+]
+
+[[package]]
+name = "gpui_renderer_macos_wgpu"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "gpui",
+ "gpui_renderer_wgpu",
+ "log",
+ "objc2 0.6.3",
+ "objc2-quartz-core 0.3.2",
+ "raw-window-handle",
 ]
 
 [[package]]
